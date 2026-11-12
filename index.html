@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MedFlow Sentinel</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#0B2530;--mist:#EEF3F2;--teal:#0F766E;--red:#C62828;--amber:#B7791F;--green:#2F855A}
+body{font-family:'Schibsted Grotesk',system-ui,sans-serif;background:var(--mist);color:var(--ink)}
+.card{background:#fff;border:1px solid #d5e0de;border-radius:10px}
+.btn{background:var(--ink);color:#fff;border-radius:8px;padding:.6rem 1rem;font-weight:700}.btn:hover{background:var(--teal)}
+.ghost{border:1px solid #b8c9c6;border-radius:8px;padding:.4rem .75rem;font-weight:500;background:#fff}.ghost:hover{border-color:var(--teal)}
+.tab[aria-selected=true]{background:var(--ink);color:#fff}
+:focus-visible{outline:3px solid var(--teal);outline-offset:2px}
+textarea,input{border:1px solid #b8c9c6;border-radius:8px;padding:.5rem .7rem;width:100%;background:#fff}
+.Emergency,.Red,.Critical{--c:var(--red)}.Urgent,.Amber,.Elevated{--c:var(--amber)}.Routine,.Green{--c:var(--green)}
+.badge{background:var(--c);color:#fff;border-radius:999px;padding:.2rem .8rem;font-weight:800}
+.sev{border-left:5px solid var(--c);background:#fff;padding:.5rem .75rem;border-radius:6px}
+.ring{animation:ping 2.4s cubic-bezier(0,0,.2,1) infinite}@media(prefers-reduced-motion:reduce){.ring{animation:none}}
+@media print{.noprint{display:none!important}body{background:#fff}}
+</style></head>
+<body class="pb-20">
+<div class="noprint bg-amber-100 border-b border-amber-400 text-amber-900 text-sm px-4 py-2 text-center font-medium">
+Clinical Decision Support &amp; Administrative Automation Tool. Requires licensed clinician sign-off. Not a diagnostic device.</div>
+<header class="max-w-5xl mx-auto px-4 pt-5 flex items-center gap-3">
+  <div class="w-10 h-10 rounded-lg bg-[#0B2530] grid place-items-center"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#5eead4" stroke-width="2.4"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg></div>
+  <div><h1 class="text-2xl font-extrabold leading-none">MedFlow Sentinel</h1><p class="text-sm text-slate-600">Triage, dispensing safety and outbreak early-warning in one workflow</p></div>
+</header>
+<nav class="noprint max-w-5xl mx-auto px-4 mt-4 flex gap-2 overflow-x-auto" role="tablist">
+  <button class="tab ghost" role="tab" data-t="triage" aria-selected="true">Triage &amp; SOAP</button>
+  <button class="tab ghost" role="tab" data-t="rx" aria-selected="false">Pharmacy safety</button>
+  <button class="tab ghost" role="tab" data-t="radar" aria-selected="false">Surveillance radar</button>
+  <button class="tab ghost" role="tab" data-t="audit" aria-selected="false">Audit log</button>
+</nav>
+<main class="max-w-5xl mx-auto px-4 mt-4">
+
+<section id="triage" class="grid md:grid-cols-2 gap-4">
+  <div class="card p-4 space-y-3 noprint">
+    <h2 class="font-bold text-lg">Patient intake</h2>
+    <div class="flex flex-wrap gap-2" id="tsamples"></div>
+    <textarea id="ttext" rows="7" placeholder="Paste intake notes or symptoms, e.g. 'Adult male, fever for 3 days, BP 120/80, temp 38.9...'"></textarea>
+    <div class="grid grid-cols-2 gap-2"><label class="text-sm">Ward / LGA<input id="tward" value="Ikeja"></label><label class="text-sm">Age<input id="tage" type="number" placeholder="35"></label></div>
+    <button class="btn w-full" onclick="triage()">Analyse intake</button>
+  </div>
+  <div id="tout" class="space-y-3"><div class="card p-6 text-slate-500">Load a sample case or paste notes. Urgency is set by deterministic red-flag rules, never by the language model alone.</div></div>
+</section>
+
+<section id="rx" class="hidden grid md:grid-cols-2 gap-4">
+  <div class="card p-4 space-y-3 noprint">
+    <h2 class="font-bold text-lg">Prescription audit</h2>
+    <div class="flex flex-wrap gap-2" id="rsamples"></div>
+    <div class="flex flex-wrap items-center gap-2"><label class="ghost cursor-pointer">Take photo<input type="file" accept="image/*" capture="environment" hidden onchange="scan(this)"></label>
+<label class="ghost cursor-pointer">Upload photo or PDF<input type="file" accept="image/*,application/pdf" hidden onchange="scan(this)"></label><span id="rscan" class="text-sm text-slate-600" role="status"></span></div>
+    <textarea id="rtext" rows="5" placeholder="Amoxicillin 500mg TDS x 5 days&#10;Ibuprofen 400mg TDS x 3 days"></textarea>
+    <div class="grid grid-cols-2 gap-2"><label class="text-sm">Age<input id="rage" type="number"></label><label class="text-sm">Weight (kg, paediatric)<input id="rwt" type="number"></label></div>
+    <label class="text-sm block">Allergies<input id="rall" placeholder="penicillin, sulfa"></label>
+    <label class="text-sm block">Current medications<input id="rcur" placeholder="warfarin, amlodipine"></label>
+    <button class="btn w-full" onclick="audit()">Run safety audit</button>
+  </div>
+  <div id="rout" class="space-y-3"><div class="card p-6 text-slate-500">Doses, interactions, allergies and duplicate classes are checked by Python rules. The model only parses text.</div></div>
+</section>
+
+<section id="radar" class="hidden space-y-4"><div id="rdr"></div></section>
+
+<section id="audit" class="hidden"><div class="card p-4 overflow-x-auto"><div class="flex justify-between items-center mb-3"><h2 class="font-bold text-lg">Immutable audit log</h2><span id="chain" class="text-sm font-bold"></span></div><div id="alog"></div></div></section>
+</main>
+
+<script>
+const $=i=>document.getElementById(i),esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function api(p,o){const r=await fetch(p,o&&{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(o)});const j=await r.json();if(!r.ok)throw new Error(j.detail||'Request failed');return j}
+let last={};
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.setAttribute('aria-selected',x===b));
+ ['triage','rx','radar','audit'].forEach(t=>$(t).classList.toggle('hidden',t!==b.dataset.t));if(b.dataset.t==='radar')radar();if(b.dataset.t==='audit')alog()});
+const TS={'Chest pain':['58-year-old male, crushing chest pain radiating to left arm for 40 minutes, sweating, short of breath. BP 88/60, HR 124, SpO2 91%.','Surulere',58],
+'Cholera-like':['26-year-old female, profuse watery diarrhoea and repeated vomiting since yesterday, sunken eyes, very weak, not passing urine. Temp 37.8, HR 112.','Mushin',26],
+'Malaria-like':['34-year-old, fever with chills and headache for 3 days, body aches. Temp 38.9, BP 118/76, HR 96.','Ikeja',34],
+'Routine':['22-year-old with mild sore throat and cough for 2 days, no fever. Temp 36.9, BP 112/70, SpO2 98%.','Kosofe',22]};
+const RS={'Red: bleeding risk':['Warfarin 5mg OD x 30 days\nIbuprofen 400mg TDS x 5 days\nAmoxicillin 500mg TDS x 5 days',68,'','penicillin','',''],
+'Paediatric overdose':['Paracetamol 1000mg QDS x 3 days',4,16,'','',''],'Green: clean':['Artemether-lumefantrine 80mg BD x 3 days\nParacetamol 500mg TDS x 3 days',29,'','','','']};
+for(const k in TS){const b=document.createElement('button');b.className='ghost text-sm';b.textContent=k;b.onclick=()=>{$('ttext').value=TS[k][0];$('tward').value=TS[k][1];$('tage').value=TS[k][2];triage()};$('tsamples').append(b)}
+for(const k in RS){const b=document.createElement('button');b.className='ghost text-sm';b.textContent=k;b.onclick=()=>{const[v,a,w,al,cu]=RS[k];$('rtext').value=v;$('rage').value=a;$('rwt').value=w;$('rall').value=al;$('rcur').value=cu;audit()};$('rsamples').append(b)}
+const exp=(j,name)=>`<div class="noprint flex gap-2"><button class="ghost" onclick="dl('${name}')">Export JSON</button><button class="ghost" onclick="print()">Print / save as PDF</button></div>`;
+function dl(n){const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(last[n],null,2)],{type:'application/json'}));a.download=n+'-summary.json';a.click()}
+async function triage(){try{const r=await api('/analyze-intake',{text:$('ttext').value,ward:$('tward').value,age:+$('tage').value||null});last.triage=r;
+$('tout').innerHTML=`<div class="card p-4 flex items-center gap-3 ${r.triage}"><span class="badge text-lg">${r.triage}</span><span class="text-sm text-slate-600">Audit #${r.audit_id} · ${esc(r.extraction_source)}</span></div>
+${r.red_flags.length?`<div class="space-y-2">${r.red_flags.map(f=>`<div class="sev ${f.startsWith('Red')?'Red':'Urgent'}">${esc(f)}</div>`).join('')}</div>`:''}
+<div class="card p-4 space-y-2"><h3 class="font-bold">SOAP note</h3>${[['Subjective','S'],['Objective','O'],['Assessment','A'],['Plan','P']].map(([n,k])=>`<div><div class="font-bold text-sm text-teal-800">${n}</div><p>${esc(r.soap[k])}</p></div>`).join('')}</div>
+<div class="card p-4"><h3 class="font-bold mb-2">Suggested ICD-10</h3><div class="flex flex-wrap gap-2">${r.icd10.map(i=>`<span class="ghost text-sm"><b>${i.code}</b> ${esc(i.label)}</span>`).join('')||'None suggested'}</div></div>${exp(r,'triage')}`}catch(e){$('tout').innerHTML=`<div class="sev Red">${esc(e.message)}</div>`}}
+const b64=f=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]);r.onerror=no;r.readAsDataURL(f)});
+async function shrink(f){if(!f.type.startsWith('image/'))return f;const i=await createImageBitmap(f),k=Math.min(1,1600/Math.max(i.width,i.height)),c=document.createElement('canvas');c.width=i.width*k;c.height=i.height*k;c.getContext('2d').drawImage(i,0,0,c.width,c.height);return new Promise(r=>c.toBlob(r,'image/jpeg',.85))}
+async function scan(inp){const f=inp.files[0];if(!f)return;const st=$('rscan');st.textContent='Reading prescription...';
+ try{const b=await shrink(f),r=await api('/scan-prescription',{data:await b64(b),mime:b.type||f.type,name:f.name});
+ $('rtext').value=r.prescription_text;if(r.age&&!$('rage').value)$('rage').value=r.age;if(r.weight_kg&&!$('rwt').value)$('rwt').value=r.weight_kg;if(r.allergies&&!$('rall').value)$('rall').value=r.allergies;
+ st.textContent=r.illegible?`${r.illegible} unreadable word(s) marked [illegible]. Fix them against the original, then run the audit.`:'Check the text against the original, then run the audit.'}
+ catch(e){st.textContent=e.message||'Could not read this file.'}inp.value=''}
+async function audit(){try{const r=await api('/audit-prescription',{prescription:$('rtext').value,age:+$('rage').value||0,weight_kg:+$('rwt').value||null,allergies:$('rall').value,current_meds:$('rcur').value,ward:$('tward').value});last.rx=r;
+$('rout').innerHTML=`<div class="card p-4 flex items-center gap-3 ${r.risk}"><span class="badge text-lg">${r.risk}</span><div><b>${r.clearance}</b><div class="text-sm text-slate-600">Risk score ${r.score}/100 · Audit #${r.audit_id}</div></div></div>
+<div class="space-y-2">${r.findings.map(f=>`<div class="sev ${f.severity}"><b>${f.category}</b>: ${esc(f.message)}</div>`).join('')||'<div class="sev Green">No rule violations found.</div>'}</div>
+<div class="card p-4 overflow-x-auto"><h3 class="font-bold mb-2">Parsed prescription</h3><table class="w-full text-sm"><tr class="text-left"><th>Drug</th><th>Strength</th><th>Freq/day</th><th>Days</th><th>Daily mg</th></tr>${r.parsed.map(i=>`<tr class="border-t"><td>${esc(i.drug||i.raw)}</td><td>${i.strength_mg??'-'}</td><td>${i.freq_per_day??'-'}</td><td>${i.duration_days??'-'}</td><td>${i.daily_mg??'-'}</td></tr>`).join('')}</table></div>
+<div class="card p-4"><h3 class="font-bold mb-2">WhatsApp adherence schedule</h3><pre class="whitespace-pre-wrap text-sm bg-[#E7F5DE] rounded-lg p-3">${esc(r.whatsapp)}</pre>
+<div class="noprint flex gap-2 mt-2"><button class="ghost" onclick="navigator.clipboard.writeText(last.rx.whatsapp)">Copy</button><a class="ghost" target="_blank" href="https://wa.me/?text=${encodeURIComponent(r.whatsapp)}">Open in WhatsApp</a></div></div>${exp(r,'rx')}`}catch(e){$('rout').innerHTML=`<div class="sev Red">${esc(e.message)}</div>`}}
+async function radar(){const s=await api('/surveillance-stats'),names=Object.keys(s.trend),mx=Math.max(1,...names.flatMap(n=>s.trend[n]));
+const spark=a=>{const p=a.map((v,i)=>`${i*20},${48-v/mx*44}`).join(' ');return `<svg viewBox="0 0 260 52" class="w-full h-12"><polyline points="${p}" fill="none" stroke="#0F766E" stroke-width="2.5"/></svg>`};
+const bar=(l,v,m)=>`<div class="flex items-center gap-2 text-sm"><span class="w-40 shrink-0 truncate">${esc(l)}</span><div class="flex-1 bg-slate-100 rounded h-3"><div class="h-3 rounded bg-teal-700" style="width:${v/m*100}%"></div></div><b>${v}</b></div>`;
+$('rdr').innerHTML=`<div class="card p-5 flex items-center gap-4"><div class="relative w-12 h-12"><span class="ring absolute inset-0 rounded-full ${s.alerts.length?'bg-red-500':'bg-emerald-500'} opacity-60"></span><span class="absolute inset-3 rounded-full ${s.alerts.length?'bg-red-600':'bg-emerald-600'}"></span></div><div><h2 class="font-extrabold text-xl">${s.alerts.length?s.alerts.length+' active outbreak alert'+(s.alerts.length>1?'s':''):'No anomalies above baseline'}</h2><p class="text-sm text-slate-600">${s.total_encounters} anonymised encounters. Alert when 7-day count is at least double the 3-week baseline.</p></div></div>
+${s.alerts.map(a=>`<div class="sev ${a.severity}"><b>${esc(a.cluster)}</b>: ${a.recent_7d} cases in 7 days vs ${a.baseline_7d} baseline (${a.ratio}x). Hotspot: ${esc(a.hotspot_ward)}. Notify the district surveillance officer.</div>`).join('')}
+<div class="grid md:grid-cols-2 gap-4"><div class="card p-4"><h3 class="font-bold mb-2">14-day symptom cluster trends</h3>${names.map(n=>`<div class="mb-1"><div class="text-sm font-medium">${esc(n)}</div>${spark(s.trend[n])}</div>`).join('')}</div>
+<div class="card p-4 space-y-2"><h3 class="font-bold">Top ICD-10 codes</h3>${s.icd_top.map(([k,v])=>bar(k,v,s.icd_top[0][1])).join('')}<h3 class="font-bold pt-2">Cases by ward (7 days)</h3>${s.wards.map(([k,v])=>bar(k,v,s.wards[0][1])).join('')}<h3 class="font-bold pt-2">Top prescribed drug classes</h3>${s.drug_classes.map(([k,v])=>bar(k,v,s.drug_classes[0][1])).join('')||'<p class="text-sm text-slate-500">Run a prescription audit to populate.</p>'}</div></div>`}
+async function alog(){const d=await api('/audit-log');$('chain').innerHTML=d.chain_intact?'<span style="color:var(--green)">Hash chain verified</span>':'<span style="color:var(--red)">Chain broken</span>';
+$('alog').innerHTML=`<table class="w-full text-sm"><tr class="text-left"><th>#</th><th>Time (UTC)</th><th>Type</th><th>Input</th><th>Rule flags</th><th>Status</th></tr>${d.rows.map(r=>{const ru=JSON.parse(r.rules||'{}');return `<tr class="border-t align-top"><td>${r.id}</td><td>${r.ts.slice(5,16).replace('T',' ')}</td><td>${r.kind}</td><td class="max-w-xs truncate" title="${esc(r.input)}">${esc(r.input)}</td><td>${esc(ru.level||ru.risk||'')}${ru.flags||ru.findings?' ('+(ru.flags||ru.findings).length+')':''}</td><td>${esc(r.status)} ${r.kind!=='sign-off'&&r.status.startsWith('Pending')?`<button class="ghost text-xs" onclick="sign(${r.id},'Approved')">Approve</button> <button class="ghost text-xs" onclick="sign(${r.id},'Rejected')">Reject</button>`:''}</td></tr>`}).join('')}</table>`}
+async function sign(id,dec){const n=prompt('Licensed clinician name and registration no.');if(!n)return;try{await api(`/audit-log/${id}/sign`,{clinician:n,decision:dec});alog()}catch(e){alert(e.message)}}
+</script></body></html>
