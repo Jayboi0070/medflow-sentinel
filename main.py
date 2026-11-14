@@ -20,7 +20,7 @@ PG = DATABASE_URL.startswith(("postgres://", "postgresql://"))  # Supabase / any
 if PG:
     import psycopg
     from psycopg.rows import dict_row
-GKEY, GMODEL = os.getenv("GEMINI_API_KEY"), os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
+GKEY, GMODEL = os.getenv("GEMINI_API_KEY"), os.getenv("GEMINI_MODEL", "gemini-flash-latest")
 app = FastAPI(title="MedFlow Sentinel")
 SECRET = os.getenv("SECRET_KEY") or secrets.token_hex(16)   # set a fixed SECRET_KEY in production
 ADMINS = {e.strip().lower() for e in os.getenv("ADMIN_EMAILS", "").split(",") if e.strip()}
@@ -116,14 +116,19 @@ def log(kind, inp, ai, rules, status="Pending clinician sign-off", ref=None, act
                     (ts, kind, inp, json.dumps(ai, default=str), json.dumps(rules, default=str), status, ref, prev, h, actor))
     i = cur.fetchone()["id"]; c.commit(); c.close(); return i
 
+LLM = {"err": ""}   # last Gemini failure, shown in the UI so a dead key/model is never mistaken for "no key"
+
 def llm_json(prompt):
     if not GKEY: return None
     try:
         r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{GMODEL}:generateContent?key={GKEY}", timeout=25,
             json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0}})
-        return json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
-    except Exception:
-        return None
+        j = r.json()
+        if r.status_code != 200:
+            LLM["err"] = f"HTTP {r.status_code} {j.get('error', {}).get('status', '')}".strip(); return None
+        return json.loads(j["candidates"][0]["content"]["parts"][0]["text"])
+    except Exception as e:
+        LLM["err"] = type(e).__name__; return None
 
 # ---------------------------------------------------------------- auth: emailed one-time code, approved professionals only
 sha = lambda x: hashlib.sha256((SECRET + x).encode()).hexdigest()
@@ -251,10 +256,10 @@ def analyze_intake(req: Intake, bg: BackgroundTasks, u=Depends(user)):
     if len(t) < 10: raise HTTPException(422, "Enter at least a short symptom description.")
     v = vitals_of(t)
     syms = [k for k, p in SYMP.items() if re.search(p, low)]
-    dur = re.search(r"(?:for|since|x|past)\s+(\d+|a|one|two|three)\s*(hour|day|week|month)s?", low)
+    dur = re.search(r"(?:for|since|x|past)\s+(\d+|a|one|two|three)\s*(minute|min|hour|day|week|month)s?", low)
     cc = t.split(".")[0][:140]
     ai = llm_json('Extract from this patient intake as JSON {"chief_complaint":str,"duration":str,"symptoms":[str]}. Do not diagnose.\n' + t)
-    src = "LLM + regex" if ai else "Rule-based extractor (no API key)"
+    src = "LLM + regex" if ai else "Rule-based extractor (" + ("no API key" if not GKEY else "Gemini call failed: " + (LLM["err"] or "unknown")) + ")"
     if ai:
         cc = ai.get("chief_complaint") or cc
         syms = sorted(set(syms) | {s.lower() for s in ai.get("symptoms", []) if s.lower() in SYMP})
