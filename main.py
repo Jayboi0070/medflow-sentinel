@@ -118,17 +118,18 @@ def log(kind, inp, ai, rules, status="Pending clinician sign-off", ref=None, act
 
 LLM = {"err": ""}   # last Gemini failure, shown in the UI so a dead key/model is never mistaken for "no key"
 
-def llm_json(prompt):
+def llm_json(prompt, parts=None, timeout=20):
     if not GKEY: return None
-    try:
-        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{GMODEL}:generateContent?key={GKEY}", timeout=25,
-            json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0}})
-        j = r.json()
-        if r.status_code != 200:
-            LLM["err"] = f"HTTP {r.status_code} {j.get('error', {}).get('status', '')}".strip(); return None
-        return json.loads(j["candidates"][0]["content"]["parts"][0]["text"])
-    except Exception as e:
-        LLM["err"] = type(e).__name__; return None
+    body = {"contents": [{"parts": [{"text": prompt}] + (parts or [])}], "generationConfig": {"responseMimeType": "application/json", "temperature": 0}}
+    for model in dict.fromkeys([GMODEL, os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite")]):   # second model if the first is overloaded or missing
+        try:
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={GKEY}", json=body, timeout=timeout); j = r.json()
+            if r.status_code == 200:
+                out = json.loads(j["candidates"][0]["content"]["parts"][0]["text"]); LLM["err"] = ""; return out
+            LLM["err"] = f"{model}: HTTP {r.status_code} {j.get('error', {}).get('status', '')}".strip()
+            if r.status_code not in (404, 429, 500, 502, 503, 504): return None
+        except Exception as e: LLM["err"] = f"{model}: {type(e).__name__}"
+    return None
 
 # ---------------------------------------------------------------- auth: emailed one-time code, approved professionals only
 sha = lambda x: hashlib.sha256((SECRET + x).encode()).hexdigest()
@@ -397,13 +398,8 @@ def _scan(req: Scan, actor, store):
     prompt = ('Transcribe the medication prescription in this file. Return JSON {"prescription_text":str,"age":number|null,"weight_kg":number|null,"allergies":str|null}. '
               'prescription_text: one medication per line, copied EXACTLY as written (drug, strength, frequency, duration). Do not correct, complete or infer anything. '
               'Mark any word you cannot read as [illegible]. If there is no prescription, return an empty prescription_text.')
-    try:
-        r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/{GMODEL}:generateContent?key={GKEY}", timeout=60,
-            json={"contents": [{"parts": [{"text": prompt}, {"inline_data": {"mime_type": req.mime, "data": req.data}}]}],
-                  "generationConfig": {"responseMimeType": "application/json", "temperature": 0}})
-        out = json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
-    except Exception:
-        raise HTTPException(502, "Could not read the file. Try a clearer, well-lit photo or a text-based PDF.")
+    out = llm_json(prompt, [{"inline_data": {"mime_type": req.mime, "data": req.data}}], timeout=45)
+    if not isinstance(out, dict): raise HTTPException(502, "Could not read the file (" + (LLM["err"] or "no response") + "). Try again in a minute or use a clearer photo.")
     text = (out.get("prescription_text") or "").strip()
     if not text: raise HTTPException(422, "No prescription text found in this file.")
     aid = store and log("scan", f"{req.name[:80]} ({req.mime}, {len(req.data) * 3 // 4096} KB; file not stored)", {"model": GMODEL}, {"chars": len(text), "illegible": text.count("[illegible]")}, actor=actor)
