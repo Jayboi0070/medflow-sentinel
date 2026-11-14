@@ -6,7 +6,9 @@ from collections import Counter
 from pathlib import Path
 import requests
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+import secrets, hmac, smtplib
+from email.message import EmailMessage
+from fastapi import FastAPI, HTTPException, Request, Response, Depends, BackgroundTasks
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -20,6 +22,12 @@ if PG:
     from psycopg.rows import dict_row
 GKEY, GMODEL = os.getenv("GEMINI_API_KEY"), os.getenv("GEMINI_MODEL", "gemini-2.0-flash")
 app = FastAPI(title="MedFlow Sentinel")
+SECRET = os.getenv("SECRET_KEY") or secrets.token_hex(16)   # set a fixed SECRET_KEY in production
+ADMINS = {e.strip().lower() for e in os.getenv("ADMIN_EMAILS", "").split(",") if e.strip()}
+MIN_AGE = 18                                                # professionals only; see README
+AUTH_ON = os.getenv("AUTH_DISABLED") != "1"                 # AUTH_DISABLED=1 is for local testing ONLY
+DEV = os.getenv("DEV_MODE") == "1"                          # prints sign-in codes to the console instead of emailing
+SAMESITE = os.getenv("COOKIE_SAMESITE", "lax")
 now = lambda: dt.datetime.utcnow().replace(microsecond=0)
 
 # ---------------------------------------------------------------- knowledge base
@@ -38,23 +46,12 @@ SYMP_ICD = {"fever": "R50.9", "cough": "R05", "diarrhoea": "R19.7", "vomiting": 
 CLUSTERS = [("Fever + bleeding (VHF-like)", {"fever", "bleeding"}, "A99"), ("Acute watery diarrhoea (cholera-like)", {"diarrhoea", "vomiting"}, "A09"),
             ("Rash + fever (measles-like)", {"rash", "fever"}, "B05.9"), ("Fever + chills (malaria-like)", {"fever", "chills"}, "B54"),
             ("Respiratory infection", {"cough", "fever"}, "J06.9")]
-# name: class, adult max mg/day, paediatric max mg/kg/day, aliases, note
-FORM = {
- "paracetamol": ("Analgesic/antipyretic", 4000, 75, ["acetaminophen", "panadol"], ""), "ibuprofen": ("NSAID", 2400, 40, ["brufen"], ""),
- "diclofenac": ("NSAID", 150, None, ["voltaren"], ""), "aspirin": ("NSAID", 4000, None, [], ""), "amoxicillin": ("Penicillin", 3000, 90, ["amoxil"], ""),
- "ciprofloxacin": ("Fluoroquinolone", 1500, None, ["cipro"], ""), "metronidazole": ("Nitroimidazole", 2400, 30, ["flagyl"], ""),
- "azithromycin": ("Macrolide", 500, 12, ["zithromax"], ""), "clarithromycin": ("Macrolide", 1000, None, [], ""),
- "artemether-lumefantrine": ("Antimalarial (ACT)", None, None, ["coartem", "artemether"], "Weight-banded regimen: verify against national malaria guideline"),
- "warfarin": ("Anticoagulant", 10, None, [], "Narrow therapeutic index: INR monitoring"), "metformin": ("Biguanide", 3000, None, ["glucophage"], ""),
- "amlodipine": ("Calcium-channel blocker", 10, None, [], ""), "lisinopril": ("ACE inhibitor", 40, None, [], ""), "losartan": ("ARB", 100, None, [], ""),
- "simvastatin": ("Statin", 40, None, [], ""), "tramadol": ("Opioid", 400, None, [], ""), "sertraline": ("SSRI", 200, None, [], ""), "omeprazole": ("PPI", 40, None, [], "")}
-FORM = {k: dict(name=k, cls=v[0], adult=v[1], ped=v[2], alias=v[3], note=v[4]) for k, v in FORM.items()}
-INTER = [("Anticoagulant", "NSAID", "Red", "Major bleeding risk"), ("warfarin", "metronidazole", "Red", "Metronidazole sharply raises INR"),
- ("warfarin", "ciprofloxacin", "Amber", "Raised INR: monitor closely"), ("simvastatin", "clarithromycin", "Red", "Rhabdomyolysis risk: withhold statin"),
- ("tramadol", "sertraline", "Red", "Serotonin syndrome and seizure risk"), ("ACE inhibitor", "ARB", "Red", "Dual RAS blockade: hyperkalaemia / AKI"),
- ("ACE inhibitor", "NSAID", "Amber", "Blunted BP control, AKI risk"), ("ARB", "NSAID", "Amber", "Blunted BP control, AKI risk"),
- ("metformin", "ciprofloxacin", "Amber", "Dysglycaemia risk"), ("amlodipine", "simvastatin", "Amber", "Limit simvastatin to 20 mg/day")]
-ALLERGY = {"penicillin": "Penicillin", "sulfa": "Sulfonamide", "nsaid": "NSAID", "aspirin": "NSAID", "ibuprofen": "NSAID", "quinolone": "Fluoroquinolone", "macrolide": "Macrolide"}
+KB = json.loads((BASE / "drugs.json").read_text(encoding="utf-8"))  # editable formulary: verify limits against Nigeria EML / BNF
+FORM = {k: dict(name=k, cls=v[0], adult=v[1], ped=v[2], alias=v[3], note=v[4]) for k, v in KB["drugs"].items()}
+INTER = [tuple(x) for x in KB["interactions"]]
+LASA = KB["lookalikes"]
+ORDER = sorted(FORM.values(), key=lambda d: -len(d["name"]))  # longest first so esomeprazole is not read as omeprazole
+ALLERGY = {"penicillin": "Penicillin", "sulfa": "Sulfonamide", "sulpha": "Sulfonamide", "nsaid": "NSAID", "aspirin": "NSAID", "ibuprofen": "NSAID", "quinolone": "Fluoroquinolone", "macrolide": "Macrolide", "cephalosporin": "Cephalosporin", "tetracycline": "Tetracycline"}
 ICON = {"Morning": "\u2600\ufe0f", "Afternoon": "\U0001F324\ufe0f", "Evening": "\U0001F305", "Night": "\U0001F319"}
 FREQ = [(r"\b(qds|qid|four times|4 times|4x)\b", 4), (r"\b(tds|tid|three times|3 times|3x|8.?hourly)\b", 3), (r"\b(bd|bid|twice|2 times|2x|12.?hourly)\b", 2), (r"\b(od|daily|once|nocte|mane|at night)\b", 1)]
 
@@ -90,6 +87,12 @@ def init():
     if PG:
         for stmt in PG_DDL: c.execute(stmt)
     else: c.c.executescript(SQLITE_DDL)
+    for stmt in ["CREATE TABLE IF NOT EXISTS users(email TEXT PRIMARY KEY, name TEXT, licence TEXT, role TEXT, status TEXT, created TEXT)",
+                 "CREATE TABLE IF NOT EXISTS otp(email TEXT PRIMARY KEY, code_hash TEXT, expires TEXT, attempts INTEGER)",
+                 "CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, email TEXT, expires TEXT)",
+                 "CREATE TABLE IF NOT EXISTS alerted(cluster TEXT PRIMARY KEY, ts TEXT)"]: c.execute(stmt)
+    try: c.execute("ALTER TABLE audit ADD COLUMN " + ("IF NOT EXISTS " if PG else "") + "actor TEXT")
+    except Exception: pass   # SQLite: column already exists
     if not c.execute("SELECT 1 FROM surv").fetchone():
         random.seed(7); rows = []
         base = {n: b for n, b in zip([x[0] for x in CLUSTERS], [0.1, 1.0, 0.5, 4.0, 3.0])}
@@ -103,14 +106,14 @@ def init():
         c.many("INSERT INTO surv(ts,ward,cluster,icd,symptoms,drugs) VALUES(?,?,?,?,?,?)", rows)
     c.commit(); c.close()
 
-def log(kind, inp, ai, rules, status="Pending clinician sign-off", ref=None):
+def log(kind, inp, ai, rules, status="Pending clinician sign-off", ref=None, actor=None):
     c = db()
     if PG: c.execute("LOCK TABLE audit IN EXCLUSIVE MODE")  # serialise writers so the hash chain stays linear
     last = c.execute("SELECT hash FROM audit ORDER BY id DESC LIMIT 1").fetchone(); prev = last["hash"] if last else "GENESIS"
-    ts, body = now().isoformat(), json.dumps([kind, inp, ai, rules, status, ref], sort_keys=True, default=str)
+    ts, body = now().isoformat(), json.dumps([kind, inp, ai, rules, status, ref, actor], sort_keys=True, default=str)
     h = hashlib.sha256((prev + ts + body).encode()).hexdigest()
-    cur = c.execute("INSERT INTO audit(ts,kind,input,ai,rules,status,ref,prev,hash) VALUES(?,?,?,?,?,?,?,?,?) RETURNING id",
-                    (ts, kind, inp, json.dumps(ai, default=str), json.dumps(rules, default=str), status, ref, prev, h))
+    cur = c.execute("INSERT INTO audit(ts,kind,input,ai,rules,status,ref,prev,hash,actor) VALUES(?,?,?,?,?,?,?,?,?,?) RETURNING id",
+                    (ts, kind, inp, json.dumps(ai, default=str), json.dumps(rules, default=str), status, ref, prev, h, actor))
     i = cur.fetchone()["id"]; c.commit(); c.close(); return i
 
 def llm_json(prompt):
@@ -121,6 +124,111 @@ def llm_json(prompt):
         return json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
     except Exception:
         return None
+
+# ---------------------------------------------------------------- auth: emailed one-time code, approved professionals only
+sha = lambda x: hashlib.sha256((SECRET + x).encode()).hexdigest()
+HITS = {}
+def limited(key, n, secs):
+    t = now().timestamp(); HITS[key] = [x for x in HITS.get(key, []) if t - x < secs]
+    if len(HITS[key]) >= n: return True
+    HITS[key].append(t); return False
+
+def session_row(request):
+    tok = request.cookies.get("mf_session")
+    if not tok: return None
+    c = db(); row = c.execute("SELECT u.* FROM sessions s JOIN users u ON u.email = s.email WHERE s.token_hash=? AND s.expires>?", (sha(tok), now().isoformat())).fetchone(); c.close()
+    return dict(row) if row else None
+
+def user(request: Request):
+    if not AUTH_ON: return {"email": "local@dev", "name": "Local dev", "licence": "n/a", "role": "admin", "status": "approved"}
+    if request.method == "POST" and request.headers.get("x-requested-with") != "medflow": raise HTTPException(403, "Bad request origin")
+    row = session_row(request)
+    if not row: raise HTTPException(401, "Please sign in")
+    if row["status"] != "approved": raise HTTPException(403, "Your account is awaiting approval")
+    return row
+
+def admin(u=Depends(user)):
+    if u["role"] != "admin": raise HTTPException(403, "Admins only")
+    return u
+
+def send_code(to, code, subject="Your MedFlow sign-in code", body=None):
+    body = body or f"Your MedFlow Sentinel sign-in code is {code}. It expires in 10 minutes. If you did not request it, ignore this email."
+    if os.getenv("RESEND_API_KEY"):   # HTTPS email API: works where SMTP ports are blocked
+        requests.post("https://api.resend.com/emails", headers={"Authorization": "Bearer " + os.environ["RESEND_API_KEY"]}, timeout=15, json={
+            "from": os.getenv("MAIL_FROM", "MedFlow <onboarding@resend.dev>"), "to": [to], "subject": subject, "text": body}).raise_for_status()
+    elif os.getenv("GMAIL_USER"):     # Gmail SMTP with an app password
+        m = EmailMessage(); m["From"], m["To"], m["Subject"] = os.environ["GMAIL_USER"], to, subject; m.set_content(body)
+        with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as sm: sm.starttls(); sm.login(os.environ["GMAIL_USER"], os.environ["GMAIL_APP_PASSWORD"]); sm.send_message(m)
+    elif DEV: print(f"[DEV] sign-in code for {to}: {code}")
+    else: raise RuntimeError("no mail provider configured")
+
+class CodeReq(BaseModel):
+    email: str
+    name: str = ""
+    licence: str = ""
+    attest: bool = False   # "I am 18+ and an authorised healthcare professional"
+
+@app.post("/auth/request-code")
+def request_code(req: CodeReq, request: Request):
+    email = req.email.strip().lower()
+    if not re.fullmatch(r"[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,}", email): raise HTTPException(422, "Enter a valid email address.")
+    if limited("ip" + (request.client.host if request.client else "?"), 10, 600) or limited("em" + email, 3, 600): raise HTTPException(429, "Too many attempts. Try again in a few minutes.")
+    c = db(); u = c.execute("SELECT status FROM users WHERE email=?", (email,)).fetchone()
+    if not u:
+        if not (req.attest and len(req.name.strip()) >= 3 and len(req.licence.strip()) >= 3):
+            c.close(); raise HTTPException(422, f"First time? Enter your name and licence number, and confirm you are {MIN_AGE}+ and an authorised healthcare professional.")
+        adm = email in ADMINS
+        c.execute("INSERT INTO users(email,name,licence,role,status,created) VALUES(?,?,?,?,?,?)", (email, req.name.strip()[:80], req.licence.strip()[:40], "admin" if adm else "clinician", "approved" if adm else "pending", now().isoformat()))
+    elif u["status"] == "blocked": c.close(); return {"ok": True}   # same reply, no code sent
+    code = f"{secrets.randbelow(10 ** 6):06d}"
+    c.execute("INSERT INTO otp(email,code_hash,expires,attempts) VALUES(?,?,?,0) ON CONFLICT(email) DO UPDATE SET code_hash=excluded.code_hash, expires=excluded.expires, attempts=0",
+              (email, sha(email + code), (now() + dt.timedelta(minutes=10)).isoformat()))
+    c.commit(); c.close()
+    try: send_code(email, code)
+    except Exception as e:
+        print("mail failed:", type(e).__name__); raise HTTPException(503, "Could not send the code. Try again shortly.")
+    return {"ok": True}
+
+class Verify(BaseModel):
+    email: str
+    code: str
+
+@app.post("/auth/verify")
+def verify(req: Verify, response: Response):
+    email, c = req.email.strip().lower(), db()
+    o, bad = c.execute("SELECT * FROM otp WHERE email=?", (email,)).fetchone(), HTTPException(401, "Invalid or expired code.")
+    if not o or o["expires"] < now().isoformat() or o["attempts"] >= 5: c.close(); raise bad
+    c.execute("UPDATE otp SET attempts=attempts+1 WHERE email=?", (email,))
+    if not hmac.compare_digest(o["code_hash"], sha(email + req.code.strip())): c.commit(); c.close(); raise bad
+    c.execute("DELETE FROM otp WHERE email=?", (email,))
+    tok = secrets.token_urlsafe(32)
+    c.execute("INSERT INTO sessions(token_hash,email,expires) VALUES(?,?,?)", (sha(tok), email, (now() + dt.timedelta(hours=12)).isoformat()))
+    u = dict(c.execute("SELECT email,name,role,status FROM users WHERE email=?", (email,)).fetchone()); c.commit(); c.close()
+    response.set_cookie("mf_session", tok, max_age=43200, httponly=True, samesite=SAMESITE, secure=SAMESITE == "none" or os.getenv("COOKIE_SECURE") == "1")
+    return u
+
+@app.get("/auth/me")
+def me(request: Request):
+    if not AUTH_ON: return {"email": "local@dev", "name": "Local dev", "role": "admin", "status": "approved"}
+    row = session_row(request)
+    if not row: raise HTTPException(401, "Please sign in")
+    return {k: row[k] for k in ("email", "name", "role", "status")}
+
+@app.post("/auth/logout")
+def logout(request: Request, response: Response):
+    tok = request.cookies.get("mf_session")
+    if tok: c = db(); c.execute("DELETE FROM sessions WHERE token_hash=?", (sha(tok),)); c.commit(); c.close()
+    response.delete_cookie("mf_session"); return {"ok": True}
+
+@app.get("/admin/users")
+def admin_users(a=Depends(admin)):
+    c = db(); r = [dict(x) for x in c.execute("SELECT email,name,licence,role,status,created FROM users ORDER BY created DESC")]; c.close(); return r
+
+@app.post("/admin/users/{email}/{action}")
+def admin_set(email: str, action: str, a=Depends(admin)):
+    if action not in ("approve", "block"): raise HTTPException(404, "Unknown action")
+    c = db(); c.execute("UPDATE users SET status=? WHERE email=?", ("approved" if action == "approve" else "blocked", email.lower())); c.commit(); c.close()
+    log("admin", f"{action} {email}", {}, {}, "Done", None, actor=a["email"]); return {"ok": True}
 
 # ---------------------------------------------------------------- Module 1: triage + SOAP
 class Intake(BaseModel):
@@ -138,7 +246,7 @@ def vitals_of(t):
     return v
 
 @app.post("/analyze-intake")
-def analyze_intake(req: Intake):
+def analyze_intake(req: Intake, bg: BackgroundTasks, u=Depends(user)):
     t, low = req.text.strip(), req.text.lower()
     if len(t) < 10: raise HTTPException(422, "Enter at least a short symptom description.")
     v = vitals_of(t)
@@ -173,7 +281,8 @@ def analyze_intake(req: Intake):
             "A": f"Triage: {level}. Suggestive cluster: {cluster}. Differential requires clinician confirmation.", "P": plan}
     out = {"triage": level, "red_flags": flags + urg, "soap": soap, "icd10": icd, "vitals": vit, "cluster": cluster, "extraction_source": src}
     c = db(); c.execute("INSERT INTO surv(ts,ward,cluster,icd,symptoms,drugs) VALUES(?,?,?,?,?,?)", (now().isoformat(), req.ward, cluster, cicd or "", ",".join(syms), "")); c.commit(); c.close()
-    out["audit_id"] = log("triage", t, {"extraction": src, "symptoms": syms, "vitals": vit}, {"level": level, "flags": flags + urg})
+    check_alerts() if os.getenv("VERCEL") else bg.add_task(check_alerts)   # serverless may freeze after the response, so run inline there
+    out["audit_id"] = log("triage", t, {"extraction": src, "symptoms": syms, "vitals": vit}, {"level": level, "flags": flags + urg}, actor=u["email"])
     return out
 
 # ---------------------------------------------------------------- Module 2: pharmacy auditor
@@ -186,28 +295,37 @@ class Rx(BaseModel):
     ward: str = "Unspecified"
 
 def find_drug(low):
-    return next((d for n, d in FORM.items() if n in low or any(a in low for a in d["alias"])), None)
+    return next((d for d in ORDER if d["name"].replace("-", " ") in low or d["name"] in low or any(x in low for x in d["alias"])), None)
+
+def find_all(text):
+    low, out = text.lower(), []
+    while (d := find_drug(low)):
+        out.append(d)
+        for t in [d["name"], d["name"].replace("-", " ")] + d["alias"]: low = low.replace(t, " ")
+    return out
 
 def parse_rx(text):
     items = []
     for line in filter(str.strip, re.split(r"[\n;]+", text)):
         low, d = line.lower(), find_drug(line.lower())
-        mg, du = re.search(r"(\d+(?:\.\d+)?)\s*(mg|g)\b", low), re.search(r"(\d+)\s*(day|week)", low)
+        mg, du = re.search(r"(\d+(?:\.\d+)?)\s*(mg|mcg|g|iu|units?)\b", low), re.search(r"(\d+)\s*(day|week)", low)
         f = next((n for p, n in FREQ if re.search(p, low)), None)
         ev = re.search(r"every\s*(\d+)\s*h", low)
         if ev: f = round(24 / int(ev[1]))
-        items.append({"raw": line.strip(), "drug": d["name"] if d else None, "strength_mg": float(mg[1]) * (1000 if mg[2] == "g" else 1) if mg else None,
+        items.append({"raw": line.strip(), "drug": d["name"] if d else None, "strength_mg": float(mg[1]) * {"g": 1000, "mcg": 0.001}.get(mg[2], 1) if mg else None,
                       "freq_per_day": f, "duration_days": int(du[1]) * (7 if du[2] == "week" else 1) if du else None})
     return items
 
 @app.post("/audit-prescription")
-def audit_prescription(req: Rx):
-    llm = llm_json('Parse this prescription into JSON {"items":[{"raw":str,"drug":str,"strength_mg":number,"freq_per_day":int,"duration_days":int}]}. Parse only; never infer doses.\n' + req.prescription)
+def audit_prescription(req: Rx, u=Depends(user)): return _audit(req, u["email"], True)
+
+def _audit(req: Rx, actor, store, use_llm=True):
+    llm = use_llm and llm_json('Parse this prescription into JSON {"items":[{"raw":str,"drug":str,"strength_mg":number,"freq_per_day":int,"duration_days":int}]}. Parse only; never infer doses.\n' + req.prescription)
     items = parse_rx(req.prescription)
     if llm and isinstance(llm.get("items"), list) and len(llm["items"]) == len(items):
         for a, b in zip(items, llm["items"]):
             for k in ("strength_mg", "freq_per_day", "duration_days"): a[k] = a[k] or b.get(k)
-    cur = [d for d in FORM.values() if d["name"] in req.current_meds.lower() or any(a in req.current_meds.lower() for a in d["alias"])]
+    cur = find_all(req.current_meds)
     rx = [FORM[i["drug"]] for i in items if i["drug"]]
     allm, F = rx + [d for d in cur if d not in rx], []
     add = lambda sev, cat, msg: F.append({"severity": sev, "category": cat, "message": msg})
@@ -230,6 +348,11 @@ def audit_prescription(req: Rx):
                 if d["cls"] == cls: add("Red", "Allergy", f"{d['name'].title()} ({cls}) conflicts with documented '{key}' allergy.")
     for d in allm:
         if d["name"] in al and not any(f["category"] == "Allergy" and d["name"].title() in f["message"] for f in F): add("Red", "Allergy", f"{d['name'].title()} matches documented allergy.")
+    if "penicillin" in al:
+        for d in allm:
+            if d["cls"] == "Cephalosporin": add("Amber", "Allergy", f"{d['name'].title()}: cephalosporin with penicillin allergy (cross-reactivity possible).")
+    for x, y in [(p, q) for p, q in LASA] + [(q, p) for p, q in LASA]:
+        if any(d["name"] == x for d in rx): add("Info", "Look-alike", f"{x.title()} sounds like {y.title()}: confirm the intended drug.")
     for n, d in enumerate(allm):
         for e in allm[n + 1:]:
             if d["name"] == e["name"]: add("Red", "Duplicate", f"{d['name'].title()} appears more than once.")
@@ -248,8 +371,9 @@ def audit_prescription(req: Rx):
         if lines: msg += [ICON[s] + " *" + s + "*"] + lines + [""]
     msg += ["Take with water; finish the full course unless your pharmacist says otherwise.", "Stop and call us if you get rash, swelling, or trouble breathing.", "_Reviewed by your pharmacist. Questions? Reply here._"]
     out = {"risk": risk, "score": score, "findings": F, "parsed": items, "whatsapp": "\n".join(msg), "clearance": {"Green": "Cleared for dispensing", "Amber": "Pharmacist review required", "Red": "HOLD: do not dispense until prescriber contacted"}[risk]}
+    if not store: return out
     c = db(); c.execute("INSERT INTO surv(ts,ward,cluster,icd,symptoms,drugs) VALUES(?,?,?,?,?,?)", (now().isoformat(), req.ward, "Rx only", "", "", ",".join(sorted({d['cls'] for d in rx})))); c.commit(); c.close()
-    out["audit_id"] = log("prescription", req.prescription, {"parsed": items, "llm_used": bool(llm)}, {"risk": risk, "findings": F})
+    out["audit_id"] = log("prescription", req.prescription, {"parsed": items, "llm_used": bool(llm)}, {"risk": risk, "findings": F}, actor=actor)
     return out
 
 # ---------------------------------------------------------------- Module 2b: prescription scanner (vision transcription only)
@@ -259,7 +383,9 @@ class Scan(BaseModel):
     name: str = "upload"
 
 @app.post("/scan-prescription")
-def scan_prescription(req: Scan):
+def scan_prescription(req: Scan, u=Depends(user)): return _scan(req, u["email"], True)
+
+def _scan(req: Scan, actor, store):
     if not GKEY: raise HTTPException(503, "Scanning needs GEMINI_API_KEY to be set on the server.")
     if req.mime not in ("image/jpeg", "image/png", "image/webp", "application/pdf"): raise HTTPException(415, "Upload a JPG, PNG, WebP or PDF.")
     if len(req.data) > 10_000_000: raise HTTPException(413, "File too large (max about 7 MB).")
@@ -275,12 +401,12 @@ def scan_prescription(req: Scan):
         raise HTTPException(502, "Could not read the file. Try a clearer, well-lit photo or a text-based PDF.")
     text = (out.get("prescription_text") or "").strip()
     if not text: raise HTTPException(422, "No prescription text found in this file.")
-    aid = log("scan", f"{req.name[:80]} ({req.mime}, {len(req.data) * 3 // 4096} KB; file not stored)", {"model": GMODEL}, {"chars": len(text), "illegible": text.count("[illegible]")})
+    aid = store and log("scan", f"{req.name[:80]} ({req.mime}, {len(req.data) * 3 // 4096} KB; file not stored)", {"model": GMODEL}, {"chars": len(text), "illegible": text.count("[illegible]")}, actor=actor)
     return {"prescription_text": text, "age": out.get("age"), "weight_kg": out.get("weight_kg"), "allergies": out.get("allergies"), "illegible": text.count("[illegible]"), "audit_id": aid}
 
 # ---------------------------------------------------------------- Module 3: surveillance
 @app.get("/surveillance-stats")
-def surveillance_stats():
+def surveillance_stats(u=Depends(user)):
     c = db(); rows = c.execute("SELECT * FROM surv").fetchall(); c.close()
     today, days = now(), [(now() - dt.timedelta(days=i)).date() for i in range(13, -1, -1)]
     age = lambda r: (today - dt.datetime.fromisoformat(r["ts"])).days
@@ -299,18 +425,17 @@ def surveillance_stats():
 
 # ---------------------------------------------------------------- audit log + sign-off
 class Sign(BaseModel):
-    clinician: str
     decision: str = "Approved"
 
 @app.post("/audit-log/{rid}/sign")
-def sign(rid: int, s: Sign):
+def sign(rid: int, s: Sign, u=Depends(user)):
     c = db(); r = c.execute("SELECT kind FROM audit WHERE id=?", (rid,)).fetchone(); c.close()
-    if not r or r["kind"] == "sign-off": raise HTTPException(404, "Record not found")
-    if s.decision not in ("Approved", "Rejected") or len(s.clinician.strip()) < 3: raise HTTPException(422, "Clinician name and decision required")
-    return {"id": log("sign-off", f"Clinician: {s.clinician.strip()}", {}, {}, s.decision, rid)}
+    if not r or r["kind"] in ("sign-off", "admin", "alert"): raise HTTPException(404, "Record not found")
+    if s.decision not in ("Approved", "Rejected"): raise HTTPException(422, "Decision must be Approved or Rejected")
+    return {"id": log("sign-off", f"Clinician: {u['name']} (licence {u.get('licence', 'n/a')})", {}, {}, s.decision, rid, actor=u["email"])}
 
 @app.get("/audit-log")
-def audit_log():
+def audit_log(u=Depends(user)):
     c = db(); rows = [dict(r) for r in c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 100")]; c.close()
     signed = {r["ref"]: r for r in rows if r["kind"] == "sign-off"}
     prev, ok = None, True
@@ -320,6 +445,96 @@ def audit_log():
     for r in rows:
         if r["kind"] != "sign-off": r["status"] = f"{signed[r['id']]['status']} ({signed[r['id']]['input'].replace('Clinician: ', '')})" if r["id"] in signed else r["status"]
     return {"chain_intact": ok, "rows": rows}
+
+# ---------------------------------------------------------------- Family & Classroom mode (no login, nothing stored, no dose advice)
+USE = [(("Analgesic",), "Eases pain and brings down fever."), (("NSAID",), "Eases pain, fever and swelling. Best taken after food."), (("Opioid",), "Strong pain relief. Causes sleepiness. Keep away from children."),
+ (("Penicillin", "Cephalosporin", "Macrolide", "Fluoroquinolone", "Tetracycline", "Nitroimidazole", "Sulfonamide", "Nitrofuran", "Lincosamide", "Aminoglycoside"), "An antibiotic for bacterial infection. Finish the course unless the pharmacist says otherwise."),
+ (("Antimalarial",), "Treats malaria. Take the full course."), (("Azole",), "Treats fungal infection."), (("Anthelmintic",), "Treats worms."),
+ (("Calcium", "ACE", "ARB", "Beta-blocker", "Thiazide", "Central", "Vasodilator"), "Lowers blood pressure. Usually taken every day for a long time."), (("Loop", "K-sparing"), "Removes extra water from the body. You may pass more urine."),
+ (("Nitrate", "Cardiac"), "Heart medicine. Needs careful checking."), (("Statin",), "Lowers cholesterol."), (("Antiplatelet", "Anticoagulant"), "Blood thinner. Many medicines react with it."),
+ (("Biguanide", "Sulfonylurea", "Thiazolidinedione", "DPP", "Insulin"), "Controls blood sugar in diabetes."), (("PPI", "H2"), "Reduces stomach acid."), (("Antiemetic", "5-HT3"), "Stops nausea and vomiting."),
+ (("Antidiarrhoeal", "Antispasmodic"), "Eases diarrhoea or stomach cramps."), (("Beta-2", "Leukotriene"), "Helps breathing in asthma."), (("Antihistamine",), "Relieves allergy symptoms. Some cause sleepiness."),
+ (("Corticosteroid",), "Reduces inflammation. Do not stop suddenly unless told."), (("Anticonvulsant",), "Prevents seizures. Never skip doses."), (("Benzodiazepine", "TCA", "SSRI", "Gabapentinoid"), "Affects the nerves or mood. Can cause sleepiness."),
+ (("Antiretroviral",), "HIV treatment. Must be taken every day without missing."), (("Antitubercular",), "TB treatment. A long course: never stop early."), (("Xanthine", "PDE5"), "Prescribed for a specific condition. Ask the pharmacist.")]
+def use_for(cls): return next((t for keys, t in USE if cls.startswith(keys)), "Ask the pharmacist what this is for.")
+
+class FamilyReq(BaseModel):
+    medicines: str
+    age_group: str = "adult"      # "child" (under 12) or "adult"
+    allergies: str = ""
+    other_meds: str = ""
+    lang: str = "en"              # en | pcm (Pidgin) | yo | ha | ig
+
+LANGS = {"pcm": "Nigerian Pidgin", "yo": "Yoruba", "ha": "Hausa", "ig": "Igbo"}
+def translate(strings, lang):
+    out = llm_json(f"Translate each string in this JSON array into {LANGS[lang]}. Keep drug names unchanged. Do not add, remove or soften any warning. Return a JSON array of the same length.\n" + json.dumps(strings))
+    return out if isinstance(out, list) and len(out) == len(strings) and all(isinstance(x, str) for x in out) else None
+
+@app.post("/family/check")
+def family_check(req: FamilyReq, request: Request):
+    if limited("fam" + (request.client.host if request.client else "?"), 40, 600): raise HTTPException(429, "Too many checks. Please wait a few minutes.")
+    if not 5 <= len(req.medicines.strip()) <= 2000: raise HTTPException(422, "Type or scan the medicine names from the label or prescription.")
+    r = _audit(Rx(prescription=req.medicines, age=8 if req.age_group == "child" else 30, allergies=req.allergies[:300], current_meds=req.other_meds[:300]), None, False)
+    meds = [{"name": FORM[i["drug"]]["name"].replace("-", " ").title(), "use": use_for(FORM[i["drug"]]["cls"])} if i["drug"] else {"name": i["raw"][:60], "use": "Not in our list. Ask the pharmacist what this is."} for i in r["parsed"]]
+    W, seen = [], set()
+    for f in r["findings"]:
+        if f["severity"] == "Info": continue
+        t = "The amount or how often may be wrong. Ask a pharmacist to check." if f["category"] in ("Dose", "Completeness", "Geriatric", "Note") else f["message"]
+        if t not in seen: seen.add(t); W.append({"level": "stop" if f["severity"] == "Red" else "check", "text": t})
+    tr = False
+    if req.lang in LANGS and GKEY:   # machine translation of the plain-language texts; falls back to English on any failure
+        t = translate([m["use"] for m in meds] + [w["text"] for w in W], req.lang)
+        if t:
+            for m, x in zip(meds, t): m["use"] = x
+            for w, x in zip(W, t[len(meds):]): w["text"] = x
+            tr = True
+    return {"verdict": "stop" if any(w["level"] == "stop" for w in W) else "check" if W else "none", "medicines": meds, "warnings": W, "schedule": r["whatsapp"], "translated": tr}
+
+@app.post("/family/scan")
+def family_scan(req: Scan, request: Request):
+    if limited("fs" + (request.client.host if request.client else "?"), 10, 600): raise HTTPException(429, "Too many scans. Please wait a few minutes.")
+    return _scan(req, None, False)
+
+CASES = [
+ (1, "Mama Ngozi's pain and blood thinner", "Mama Ngozi, 68, takes a blood thinner. Her knees hurt, so a painkiller is added.", "Warfarin 5mg OD x 30 days\nIbuprofen 400mg TDS x 5 days", 68, None, "", "Painkillers like ibuprofen raise bleeding risk with blood thinners. Always tell the pharmacist every medicine you take."),
+ (2, "Baby Tunde's fever", "Tunde is 4 years old and weighs 16 kg. He has a fever.", "Paracetamol 1000mg QDS x 3 days", 4, 16, "", "Children's doses depend on body weight. An adult dose can overdose a child."),
+ (3, "Allergy at the counter", "Mr Bello, 25, once got a rash from penicillin.", "Amoxicillin 500mg TDS x 5 days", 25, None, "penicillin", "Amoxicillin is a penicillin. Always say your allergies at every visit."),
+ (4, "Malaria visit", "Chika, 29, has malaria and a headache.", "Artemether-lumefantrine 80mg BD x 3 days\nParacetamol 500mg TDS x 3 days", 29, None, "", "Some malaria medicines are given in weight bands, so the pharmacist double-checks."),
+ (5, "Two painkillers", "Emeka, 40, has back pain and receives two tablets.", "Ibuprofen 400mg TDS x 5 days\nDiclofenac 50mg TDS x 5 days", 40, None, "", "Both are NSAIDs. Two from the same family do not help more but raise stomach and kidney risk."),
+ (6, "A clean prescription", "Aunty Ada, 55, takes tablets for blood pressure and diabetes.", "Amlodipine 5mg OD x 30 days\nMetformin 500mg BD x 30 days", 55, None, "", "Most prescriptions are fine, and checking is still good practice. Metformin and metronidazole sound alike: read names carefully.")]
+CASES = [dict(zip(("id", "title", "story", "prescription", "age", "weight_kg", "allergies", "lesson"), c), current_meds="") for c in CASES]
+
+@app.get("/classroom/cases")
+def classroom_cases(): return [{k: c[k] for k in ("id", "title", "story", "prescription", "age", "weight_kg", "allergies")} for c in CASES]
+
+@app.get("/classroom/check/{cid}")
+def classroom_check(cid: int):
+    c = next((x for x in CASES if x["id"] == cid), None)
+    if not c: raise HTTPException(404, "Case not found")
+    r = _audit(Rx(prescription=c["prescription"], age=c["age"], weight_kg=c["weight_kg"], allergies=c["allergies"]), None, False, use_llm=False)
+    return {"risk": r["risk"], "findings": r["findings"], "lesson": c["lesson"]}
+
+@app.get("/family")
+def family_page(): return FileResponse(BASE / "family.html")
+
+def check_alerts():
+    """When a cluster newly crosses the outbreak threshold, log it and notify (webhook for n8n/Make/Slack/WhatsApp bridges, and/or email). One alert per cluster per 24 h."""
+    try:
+        for a in surveillance_stats(None)["alerts"]:
+            c = db(); r = c.execute("SELECT ts FROM alerted WHERE cluster=?", (a["cluster"],)).fetchone()
+            if r and r["ts"] > (now() - dt.timedelta(hours=24)).isoformat(): c.close(); continue
+            c.execute("INSERT INTO alerted(cluster,ts) VALUES(?,?) ON CONFLICT(cluster) DO UPDATE SET ts=excluded.ts", (a["cluster"], now().isoformat())); c.commit(); c.close()
+            text = f"MedFlow outbreak alert ({a['severity']}): {a['cluster']}. {a['recent_7d']} cases in 7 days vs {a['baseline_7d']} baseline ({a['ratio']}x). Hotspot ward: {a['hotspot_ward']}. Notify the district surveillance officer."
+            log("alert", text, {}, a, "Sent", None, actor="system")
+            if os.getenv("ALERT_WEBHOOK_URL"): requests.post(os.environ["ALERT_WEBHOOK_URL"], json={"text": text, "alert": a}, timeout=10)
+            for to in filter(None, (x.strip() for x in os.getenv("ALERT_EMAILS", "").split(","))): send_code(to, "", "MedFlow outbreak alert", text)
+    except Exception as e: print("alert check failed:", type(e).__name__)
+
+@app.api_route("/ping", methods=["GET", "HEAD"])
+def ping(): return {"ok": True}   # no database call: use this for keep-alive monitors
+
+@app.get("/formulary")
+def formulary(u=Depends(user)): return {"drugs": len(FORM), "interaction_rules": len(INTER), "names": sorted(FORM)}
 
 @app.api_route("/health", methods=["GET", "HEAD"])
 def health():

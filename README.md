@@ -32,3 +32,27 @@ Blueprint from render.yaml; set GEMINI_API_KEY and DATABASE_URL in the Environme
 
 ## Prescription scanning
 Pharmacy tab > Take photo / Upload photo or PDF. Needs GEMINI_API_KEY. The model only transcribes; a pharmacist must check the text against the original before running the audit. Files are not stored; only a log line is written to the audit trail.
+
+## Formulary
+drugs.json holds 100+ drugs, interaction rules and look-alike pairs. Edit it directly (no code changes). Verify every limit against the Nigeria Essential Medicines List / BNF before clinical use. GET /formulary lists what is loaded.
+
+## Access control
+Sign-in is an emailed 6-digit code (Gmail SMTP app password or Resend). New users give name + licence number and confirm they are 18+ and authorised professionals, then an admin (ADMIN_EMAILS) approves them in the Team tab. Sessions are HttpOnly cookies (12 h). Every audit entry records who did it. For local testing set DEV_MODE=1 (codes print in the terminal) and ADMIN_EMAILS=your email.
+
+## Family & Classroom mode (/family, no login)
+Open to anyone, including students 12+. Nothing is stored or logged, no accounts or personal data are collected, and it never gives dose advice: it explains what a medicine is for, warns when a pharmacist must check (interactions, allergies, duplicates, dose concerns, unknown drugs), and builds a timetable from the label. Classroom tab: six fictional cases to guess Green/Amber/Red, then see the rule engine's answer, with teacher notes. Photo scanning here sends the image to Gemini for reading only (rate-limited per IP).
+
+## Languages (family page)
+English, Nigerian Pidgin, Yoruba, Hausa, Igbo. Pidgin has the full interface; Yoruba/Hausa/Igbo cover the emergency banner and the stop/check/ok and pharmacist messages. Medicine descriptions and warnings are machine-translated by Gemini when a key is set (English fallback if it fails). All translations MUST be reviewed by native-speaking pharmacists before public launch. Read-aloud uses the browser's speech voices, which may be missing for some languages.
+
+## Outbreak alerts
+When the radar first flags a cluster, MedFlow logs an `alert` entry in the audit trail and, if configured, POSTs it to ALERT_WEBHOOK_URL (connect that to n8n/Make to forward to WhatsApp or SMS) and/or emails ALERT_EMAILS. One alert per cluster per 24 h. The demo data already contains a cholera-like spike, so the first triage you run will fire one test alert.
+
+## Printable reports
+After any triage or prescription audit, "Print / save as PDF" opens a clean report with audit reference, findings and signature lines for the clinician.
+
+## Hosting notes
+Use /ping for keep-alive monitors (no database call, so a serverless Postgres like Neon can still sleep). Use /health occasionally as a deep check (runs SELECT 1).
+
+## Deploy free on Vercel (with Neon)
+Needs DATABASE_URL (Neon pooled string). Import the repo in Vercel (Framework: Other), add env vars (DATABASE_URL, GEMINI_API_KEY, SECRET_KEY, ADMIN_EMAILS, RESEND_API_KEY, COOKIE_SECURE=1). vercel.json routes everything to api/index.py. Limits: serverless, so in-memory rate limits reset between requests, and Vercel Hobby is for non-commercial use.

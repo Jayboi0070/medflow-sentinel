@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MedFlow Family &amp; Classroom</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+:root{--ink:#0B2530;--mist:#EEF3F2;--teal:#0F766E;--red:#C62828;--amber:#B7791F;--green:#2F855A}
+body{font-family:'Schibsted Grotesk',system-ui,sans-serif;background:var(--mist);color:var(--ink)}
+.card{background:#fff;border:1px solid #d5e0de;border-radius:10px}
+.btn{background:var(--ink);color:#fff;border-radius:8px;padding:.6rem 1rem;font-weight:700}.btn:hover{background:var(--teal)}
+.ghost{border:1px solid #b8c9c6;border-radius:8px;padding:.4rem .75rem;font-weight:500;background:#fff}.ghost:hover{border-color:var(--teal)}
+.tab[aria-selected=true]{background:var(--ink);color:#fff}
+:focus-visible{outline:3px solid var(--teal);outline-offset:2px}
+textarea,input,select{border:1px solid #b8c9c6;border-radius:8px;padding:.5rem .7rem;width:100%;background:#fff}
+.stop,.Red{--c:var(--red)}.check,.Amber{--c:var(--amber)}.none,.Green{--c:var(--green)}.Info{--c:#64748b}
+.sev{border-left:5px solid var(--c);background:#fff;padding:.5rem .75rem;border-radius:6px}
+.badge{background:var(--c);color:#fff;border-radius:999px;padding:.2rem .8rem;font-weight:800}
+</style></head>
+<body class="pb-16">
+<div data-i="em" class="bg-red-50 border-b border-red-300 text-red-900 text-sm px-4 py-2 text-center font-medium"></div>
+<header class="max-w-3xl mx-auto px-4 pt-5 flex items-center gap-3">
+  <div class="w-10 h-10 rounded-lg bg-[#0B2530] grid place-items-center"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#5eead4" stroke-width="2.4"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg></div>
+  <div><h1 class="text-2xl font-extrabold leading-none">MedFlow Family &amp; Classroom</h1><p data-i="tag" class="text-sm text-slate-600"></p></div>
+  <select id="lang" class="w-auto text-sm ml-auto" aria-label="Language" onchange="setLang(this.value)"><option value="en">English</option><option value="pcm">Pidgin</option><option value="yo">Yorùbá</option><option value="ha">Hausa</option><option value="ig">Igbo</option></select>
+  <a href="/" class="text-sm underline">For professionals</a>
+</header>
+<nav class="max-w-3xl mx-auto px-4 mt-4 flex gap-2" role="tablist">
+  <button class="tab ghost" role="tab" data-t="chk" aria-selected="true" data-i="tab1">Check a medicine</button>
+  <button class="tab ghost" role="tab" data-t="cls" aria-selected="false">Classroom</button>
+</nav>
+<main class="max-w-3xl mx-auto px-4 mt-4">
+
+<section id="chk" class="space-y-3">
+  <div class="card p-4 space-y-3">
+    <p class="text-sm text-slate-600">Type the medicine names from the label or prescription, or take a photo. This page explains what a medicine is for and warns you when something needs a pharmacist. <b>It never tells you how much to give.</b></p>
+    <div class="flex flex-wrap items-center gap-2"><label class="ghost cursor-pointer"><span data-i="photo">Take photo</span><input type="file" accept="image/*" capture="environment" hidden onchange="scan(this)"></label>
+    <label class="ghost cursor-pointer"><span data-i="upload">Upload photo or PDF</span><input type="file" accept="image/*,application/pdf" hidden onchange="scan(this)"></label><span id="st" class="text-sm text-slate-600" role="status"></span></div>
+    <div id="prev"></div>
+    <textarea id="med" rows="4" placeholder="Example: Amoxicillin 500mg three times a day for 5 days"></textarea>
+    <label id="ver" class="hidden text-sm flex gap-2 items-start"><input id="vc" type="checkbox" class="w-auto mt-1"> The text above matches the label</label>
+    <div class="grid sm:grid-cols-2 gap-2"><label class="text-sm">Who is it for?<select id="ag"><option value="adult">Teen or adult</option><option value="child">Child under 12</option></select></label>
+    <label class="text-sm">Allergies<input id="al" placeholder="e.g. penicillin"></label></div>
+    <label class="text-sm block">Other medicines they take<input id="ot" placeholder="e.g. warfarin, amlodipine"></label>
+    <button class="btn w-full" onclick="check()" data-i="check">Check</button>
+  </div>
+  <div id="res" aria-live="polite"></div>
+</section>
+
+<section id="cls" class="hidden space-y-3">
+  <div class="card p-4"><h2 class="font-bold text-lg">Practice with pretend patients</h2>
+  <p class="text-sm text-slate-600">All cases are made up. Read the prescription, guess the risk, then see what the safety rules say. Score: <b id="sc">0/0</b></p>
+  <div id="cases" class="flex flex-wrap gap-2 mt-3"></div></div>
+  <div id="case"></div>
+  <details class="card p-4"><summary class="font-bold cursor-pointer">Teacher notes</summary>
+  <ol class="list-decimal ml-5 mt-2 space-y-1 text-sm"><li>Pick a case together and read the story aloud.</li><li>Ask students to guess Green, Amber or Red before revealing the result.</li><li>Discuss why: look for interactions, allergies, weight-based doses and doubled-up medicine families.</li><li>Stress the real-life rule: never give or change a medicine without a pharmacist or doctor.</li><li>Extension: students write their own pretend case and trade it with a partner.</li></ol>
+  <button class="ghost mt-3" onclick="print()">Print this page</button></details>
+</section>
+</main>
+<footer data-i="foot" class="max-w-3xl mx-auto px-4 mt-6 text-xs text-slate-600">Educational information only, not medical advice. Always show medicines to a pharmacist or doctor before giving them. Nothing you type or photograph is stored. Medicine descriptions are general and may not fit every person.</footer>
+
+<script>
+const $=i=>document.getElementById(i),esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function api(p,o){const r=await fetch(p,{method:o?'POST':'GET',headers:{'Content-Type':'application/json'},body:o?JSON.stringify(o):undefined});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.detail||'Something went wrong');return j}
+document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.setAttribute('aria-selected',x===b));['chk','cls'].forEach(t=>$(t).classList.toggle('hidden',t!==b.dataset.t));if(b.dataset.t==='cls'&&!$('cases').children.length)loadCases()});
+const b64=f=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]);r.onerror=no;r.readAsDataURL(f)});
+async function shrink(f){if(!f.type.startsWith('image/'))return f;const i=await createImageBitmap(f),k=Math.min(1,1600/Math.max(i.width,i.height)),c=document.createElement('canvas');c.width=i.width*k;c.height=i.height*k;c.getContext('2d').drawImage(i,0,0,c.width,c.height);return new Promise(r=>c.toBlob(r,'image/jpeg',.85))}
+async function scan(inp){const f=inp.files[0];if(!f)return;$('st').textContent='Reading...';
+ try{const b=await shrink(f),r=await api('/family/scan',{data:await b64(b),mime:b.type||f.type,name:'upload'}),u=URL.createObjectURL(f);
+ $('prev').innerHTML=f.type==='application/pdf'?`<iframe src="${u}" class="w-full h-56 rounded border" title="Original"></iframe>`:`<img src="${u}" alt="Original label" class="w-full max-h-56 object-contain rounded border">`;
+ $('med').value=r.prescription_text;$('ver').classList.remove('hidden');$('vc').checked=false;$('st').textContent=r.illegible?`${r.illegible} word(s) were unreadable. Fix them by hand.`:'Check the text matches the label, then press Check.'}
+ catch(e){$('st').textContent=e.message}inp.value=''}
+async function check(){if(!$('ver').classList.contains('hidden')&&!$('vc').checked){$('res').innerHTML='<div class="sev check">Tick the box to confirm the text matches the label.</div>';return}
+ try{const r=await api('/family/check',{medicines:$('med').value,age_group:$('ag').value,allergies:$('al').value,other_meds:$('ot').value,lang:L});
+ const V={stop:[t('stop'),'stop'],check:[t('checkv'),'check'],none:[t('none'),'none']}[r.verdict];
+ $('res').innerHTML=`<div class="card p-4 flex gap-3 items-center ${V[1]}"><span class="badge">${r.verdict==='stop'?'STOP':r.verdict==='check'?'CHECK':'OK?'}</span><b>${V[0]}</b></div>
+ ${r.warnings.map(w=>`<div class="sev ${w.level}">${esc(w.text)}</div>`).join('')}
+ ${$('ag').value==='child'?'<div class="sev check">'+t('childnote')+'</div>':''}
+ <div class="card p-4"><h3 class="font-bold mb-2">${t('uses')}</h3>${r.medicines.map(m=>`<p class="mb-1"><b>${esc(m.name)}</b>: ${esc(m.use)}</p>`).join('')}</div>
+ <div class="card p-4"><h3 class="font-bold mb-2">${t('timetable')}</h3><pre class="whitespace-pre-wrap text-sm bg-[#E7F5DE] rounded-lg p-3">${esc(r.schedule)}</pre></div>
+ <div class="sev stop"><b>${t('show')}</b></div>${r.translated?'<div class="sev Info">Machine-translated: confirm with a pharmacist.</div>':''}
+ <div class="flex flex-wrap gap-2"><button class="ghost" onclick="speak()">${t('read')}</button><a class="ghost" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(r.schedule)}">Share timetable on WhatsApp</a></div>`}catch(e){$('res').innerHTML=`<div class="sev stop">${esc(e.message)}</div>`}}
+let done=0,right=0,cur=null;
+async function loadCases(){const c=await api('/classroom/cases');window.CS=c;$('cases').innerHTML=c.map(x=>`<button class="ghost text-sm" onclick="pick(${x.id})">${esc(x.title)}</button>`).join('')}
+function pick(id){cur=CS.find(x=>x.id===id);$('case').innerHTML=`<div class="card p-4 space-y-2"><h3 class="font-bold">${esc(cur.title)}</h3><p>${esc(cur.story)}</p>
+ <pre class="whitespace-pre-wrap text-sm bg-slate-50 rounded p-3">${esc(cur.prescription)}</pre><p class="text-sm text-slate-600">Age ${cur.age}${cur.weight_kg?`, ${cur.weight_kg} kg`:''}${cur.allergies?`, allergy: ${esc(cur.allergies)}`:''}</p>
+ <p class="font-bold pt-2">Your guess: how risky is this?</p><div class="flex gap-2">${['Green','Amber','Red'].map(g=>`<button class="ghost ${g}" style="border-color:var(--c);border-width:2px" onclick="guess('${g}')">${g}</button>`).join('')}</div><div id="rev" aria-live="polite"></div></div>`}
+async function guess(g){const r=await api('/classroom/check/'+cur.id);done++;if(g===r.risk)right++;$('sc').textContent=right+'/'+done;
+ $('rev').innerHTML=`<div class="pt-3 space-y-2"><p><span class="badge ${r.risk}">${r.risk}</span> ${g===r.risk?'You got it!':'Not quite. You guessed '+g+'.'}</p>${r.findings.filter(f=>f.severity!=='Info').map(f=>`<div class="sev ${f.severity}"><b>${esc(f.category)}</b>: ${esc(f.message)}</div>`).join('')||'<div class="sev Green">No rule violations found.</div>'}<div class="sev Info"><b>Lesson:</b> ${esc(r.lesson)}</div></div>`}
+const T={"en": {"em": "Very sick, struggling to breathe, or took too much medicine? Go to the nearest hospital or call 112 now.", "tag": "Understand medicines. No sign-up. Nothing is saved.", "tab1": "Check a medicine", "photo": "Take photo", "upload": "Upload photo or PDF", "check": "Check", "foot": "Educational information only, not medical advice. Always show medicines to a pharmacist or doctor before giving them. Nothing you type or photograph is stored. Medicine descriptions are general and may not fit every person.", "stop": "Stop: ask a pharmacist before giving this", "checkv": "Check with a pharmacist first", "none": "No warnings found by our checks. This does not mean it is safe. Still ask a pharmacist.", "show": "Show this to a pharmacist or doctor before giving any medicine.", "childnote": "Children's doses depend on weight. Always confirm the amount with a pharmacist or doctor.", "uses": "What these medicines are for", "timetable": "Daily timetable (from what the label says)", "read": "Read aloud"}, "pcm": {"em": "Person dey very sick, dey struggle to breathe, or don take too much medicine? Go the nearest hospital or call 112 sharp-sharp.", "tag": "Sabi wetin your medicine be. No sign-up. We no dey save anything.", "tab1": "Check medicine", "photo": "Snap photo", "upload": "Upload photo or PDF", "check": "Check am", "foot": "This one na education only, no be medical advice. Always show medicine to pharmacist or doctor before you give anybody. We no dey save anything wey you type or snap. Wetin we talk about medicine na general talk, e fit no fit everybody.", "stop": "Stop: ask pharmacist before you give am", "checkv": "Check with pharmacist first", "none": "We no see warning, but e no mean say e safe. Still ask pharmacist.", "show": "Show pharmacist or doctor before you give any medicine.", "childnote": "Pikin medicine dose dey depend on weight. Confirm the amount with pharmacist or doctor.", "uses": "Wetin these medicine dey do", "timetable": "Daily timetable (from wetin the label talk)", "read": "Read am for me"}, "yo": {"em": "Ṣé ẹnìkan ń ṣàìsàn gidigidi, tàbí ó ń rí ìṣòro mímí, tàbí ó ti mu oògùn jù? Lọ sí ilé ìwòsàn tó súnmọ́ tòsí tàbí pe 112 báyìí.", "check": "Yẹ̀ ẹ́ wò", "stop": "Dúró: bi oníṣègùn oògùn (pharmacist) kí o tó fún un ní oògùn yìí", "checkv": "Kọ́kọ́ bi oníṣègùn oògùn (pharmacist) láti yẹ̀ ẹ́ wò", "none": "A kò rí ìkìlọ̀ kankan, ṣùgbọ́n ìyẹn kò túmọ̀ sí pé ó ní ààbò. Tún bi oníṣègùn oògùn.", "show": "Fi han oníṣègùn oògùn tàbí dókítà kí o tó fún ẹnikẹ́ni ní oògùn."}, "ha": {"em": "Wani yana ciwo sosai, yana wahalar numfashi, ko ya sha maganin da ya wuce kima? Je asibiti mafi kusa ko ka kira 112 yanzu.", "check": "Duba", "stop": "Tsaya: ka tambayi likitan magunguna (pharmacist) kafin ka ba da wannan magani", "checkv": "Fara tambayar likitan magunguna (pharmacist)", "none": "Ba mu ga gargadi ba, amma hakan ba yana nufin lafiya ba ne. Ka sake tambayar likitan magunguna.", "show": "Nuna wa likitan magunguna ko likita kafin ka ba kowa magani."}, "ig": {"em": "Ọ dị onye na-arịa ọrịa nke ukwuu, na-esiri ya ike iku ume, ma ọ bụ ọ risịrị ọgwụ karịa nke kwesịrị? Gaa ụlọ ọgwụ kacha nso ma ọ bụ kpọọ 112 ugbu a.", "check": "Lelee", "stop": "Kwụsị: jụọ onye na-ere ọgwụ (pharmacist) tupu ị nye ọgwụ a", "checkv": "Buru ụzọ jụọ onye na-ere ọgwụ (pharmacist)", "none": "Anyị ahụghị ịdọ aka ná ntị, mana nke ahụ apụtaghị na ọ dị mma. Ka jụọ onye na-ere ọgwụ.", "show": "Gosi onye na-ere ọgwụ ma ọ bụ dọkịta tupu ị nye onye ọ bụla ọgwụ."}};
+let L='en';try{L=localStorage.getItem('lang')||'en'}catch(e){}
+const t=k=>(T[L]&&T[L][k])||T.en[k];
+function setLang(l){L=l;try{localStorage.setItem('lang',l)}catch(e){}$('lang').value=l;document.querySelectorAll('[data-i]').forEach(e=>e.textContent=t(e.dataset.i));document.documentElement.lang=l==='pcm'?'en':l}
+function speak(){speechSynthesis.cancel();const u=new SpeechSynthesisUtterance($('res').innerText);u.lang={pcm:'en-NG',yo:'yo',ha:'ha',ig:'ig'}[L]||'en-NG';speechSynthesis.speak(u)}
+setLang(L);
+</script></body></html>
