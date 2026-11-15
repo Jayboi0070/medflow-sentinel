@@ -1,7 +1,8 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>MedFlow Sentinel</title>
-<script src="https://cdn.tailwindcss.com">boot();</script>
+<link rel="manifest" href="/manifest.webmanifest"><meta name="theme-color" content="#0B2530"><link rel="apple-touch-icon" href="/icon-192.png">
+<script src="https://cdn.tailwindcss.com"></script>
 <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700;800&display=swap" rel="stylesheet">
 <style>
 :root{--ink:#0B2530;--mist:#EEF3F2;--teal:#0F766E;--red:#C62828;--amber:#B7791F;--green:#2F855A}
@@ -23,7 +24,7 @@ textarea,input{border:1px solid #b8c9c6;border-radius:8px;padding:.5rem .7rem;wi
 <h2 class="font-extrabold text-xl">Sign in to MedFlow Sentinel</h2><p class="text-sm text-slate-600">For authorised healthcare professionals aged 18+. We email you a 6-digit code.</p>
 <input id="gem" type="email" placeholder="you@gmail.com" autocomplete="email">
 <div id="gnew" class="hidden space-y-2"><input id="gname" placeholder="Full name"><input id="glic" placeholder="Licence / registration number"><label class="text-sm flex gap-2 items-start"><input id="gatt" type="checkbox" class="w-auto mt-1"> I am 18+ and an authorised healthcare professional</label></div>
-<button class="text-sm underline" onclick="$('gnew').classList.toggle('hidden')">First time here?</button>
+<button class="text-sm underline" onclick="$('gnew').classList.toggle('hidden')">First time here?</button> <button class="text-sm underline" onclick="haveCode()">I already have a code</button>
 <div id="gcode" class="hidden"><input id="gc" inputmode="numeric" maxlength="6" placeholder="6-digit code" autocomplete="one-time-code"></div>
 <button id="gbtn" class="btn w-full" onclick="gstep()">Email me a code</button><p id="gmsg" class="text-sm" role="status"></p><a href="/family" class="text-sm underline block text-center">Family or classroom? Open the no-login mode</a></div></div>
 <div class="noprint bg-amber-100 border-b border-amber-400 text-amber-900 text-sm px-4 py-2 text-center font-medium">
@@ -45,7 +46,7 @@ Clinical Decision Support &amp; Administrative Automation Tool. Requires license
   <div class="card p-4 space-y-3 noprint">
     <h2 class="font-bold text-lg">Patient intake</h2>
     <div class="flex flex-wrap gap-2" id="tsamples"></div>
-    <textarea id="ttext" rows="7" placeholder="Paste intake notes or symptoms, e.g. 'Adult male, fever for 3 days, BP 120/80, temp 38.9...'"></textarea>
+    <textarea id="ttext" rows="7" placeholder="Symptoms only: no names or phone numbers. e.g. 'Adult male, fever for 3 days, BP 120/80, temp 38.9...'"></textarea>
     <div class="grid grid-cols-2 gap-2"><label class="text-sm">Ward / LGA<input id="tward" value="Ikeja"></label><label class="text-sm">Age<input id="tage" type="number" placeholder="35"></label></div>
     <button class="btn w-full" onclick="triage()">Analyse intake</button>
   </div>
@@ -71,7 +72,7 @@ Clinical Decision Support &amp; Administrative Automation Tool. Requires license
 
 <section id="radar" class="hidden space-y-4"><div id="rdr"></div></section>
 
-<section id="audit" class="hidden"><div class="card p-4 overflow-x-auto"><div class="flex justify-between items-center mb-3"><h2 class="font-bold text-lg">Immutable audit log</h2><span id="chain" class="text-sm font-bold"></span></div><div id="alog"></div></div></section>
+<section id="audit" class="hidden"><div class="card p-4 overflow-x-auto"><div class="flex justify-between items-center mb-3"><h2 class="font-bold text-lg">Immutable audit log</h2><span><a id="csvl" class="ghost text-sm hidden" href="/admin/audit.csv">Export CSV</a> <span id="chain" class="text-sm font-bold"></span></span></div><div id="alog"></div></div></section>
 <section id="team" class="hidden"><div class="card p-4 overflow-x-auto"><h2 class="font-bold text-lg mb-3">Team access</h2><div id="tm"></div></div></section>
 </main>
 
@@ -85,8 +86,10 @@ $('gate').classList.add('hidden');$('who').textContent=me.name;if(me.role==='adm
 async function boot(){try{me=await api('/auth/me');enter()}catch(e){$('gate').classList.remove('hidden')}}
 async function gstep(){const m=$('gmsg');m.textContent='';try{if(!stage){await api('/auth/request-code',{email:$('gem').value,name:$('gname').value,licence:$('glic').value,attest:$('gatt').checked});stage=1;$('gcode').classList.remove('hidden');$('gbtn').textContent='Verify code';m.textContent='Code sent. Check your inbox and spam folder.'}
 else{me=await api('/auth/verify',{email:$('gem').value,code:$('gc').value});enter()}}catch(e){m.textContent=e.message}}
+function haveCode(){stage=1;$('gcode').classList.remove('hidden');$('gbtn').textContent='Verify code'}
 async function logout(){await api('/auth/logout',{});location.reload()}
-async function team(){const u=await api('/admin/users');$('tm').innerHTML=`<table class="w-full text-sm"><tr class="text-left"><th>Name</th><th>Licence</th><th>Status</th><th></th></tr>${u.map(x=>`<tr class="border-t"><td>${esc(x.name)}<br><span class="text-xs text-slate-500">${esc(x.email)}</span></td><td>${esc(x.licence)}</td><td>${x.status}</td><td><button class="ghost text-xs" onclick="setu('${esc(x.email)}','approve')">Approve</button> <button class="ghost text-xs" onclick="setu('${esc(x.email)}','block')">Block</button></td></tr>`).join('')}</table>`}
+async function team(){const u=await api('/admin/users');$('tm').innerHTML=`<table class="w-full text-sm"><tr class="text-left"><th>Name</th><th>Licence</th><th>Status</th><th></th></tr>${u.map(x=>`<tr class="border-t"><td>${esc(x.name)}<br><span class="text-xs text-slate-500">${esc(x.email)}</span></td><td>${esc(x.licence)}</td><td>${x.status}</td><td><button class="ghost text-xs" onclick="setu('${esc(x.email)}','approve')">Approve</button> <button class="ghost text-xs" onclick="setu('${esc(x.email)}','block')">Block</button> <button class="ghost text-xs" onclick="icode('${esc(x.email)}')">Get code</button></td></tr>`).join('')}</table>`}
+async function icode(e){try{const r=await api('/admin/issue-code/'+encodeURIComponent(e),{});prompt('Send this sign-in code to the user (valid '+r.expires_minutes+' min):',r.code)}catch(x){alert(x.message)}}
 async function setu(e,a){await api(`/admin/users/${encodeURIComponent(e)}/${a}`,{});team()}
 let last={};
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.setAttribute('aria-selected',x===b));
@@ -125,14 +128,15 @@ $('rout').innerHTML=`<div class="card p-4 flex items-center gap-3 ${r.risk}"><sp
 <div class="card p-4 overflow-x-auto"><h3 class="font-bold mb-2">Parsed prescription</h3><table class="w-full text-sm"><tr class="text-left"><th>Drug</th><th>Strength</th><th>Freq/day</th><th>Days</th><th>Daily mg</th></tr>${r.parsed.map(i=>`<tr class="border-t"><td>${esc(i.drug||i.raw)}</td><td>${i.strength_mg??'-'}</td><td>${i.freq_per_day??'-'}</td><td>${i.duration_days??'-'}</td><td>${i.daily_mg??'-'}</td></tr>`).join('')}</table></div>
 <div class="card p-4"><h3 class="font-bold mb-2">WhatsApp adherence schedule</h3><pre class="whitespace-pre-wrap text-sm bg-[#E7F5DE] rounded-lg p-3">${esc(r.whatsapp)}</pre>
 <div class="noprint flex gap-2 mt-2"><button class="ghost" onclick="navigator.clipboard.writeText(last.rx.whatsapp)">Copy</button><a class="ghost" target="_blank" href="https://wa.me/?text=${encodeURIComponent(r.whatsapp)}">Open in WhatsApp</a></div></div>${exp(r,'rx')}`}catch(e){$('rout').innerHTML=`<div class="sev Red">${esc(e.message)}</div>`}}
+async function purge(){if(!confirm('Delete all synthetic demo records? The radar will then show only real encounters.'))return;await api('/admin/purge-demo',{});radar()}
 async function radar(){const s=await api('/surveillance-stats'),names=Object.keys(s.trend),mx=Math.max(1,...names.flatMap(n=>s.trend[n]));
 const spark=a=>{const p=a.map((v,i)=>`${i*20},${48-v/mx*44}`).join(' ');return `<svg viewBox="0 0 260 52" class="w-full h-12"><polyline points="${p}" fill="none" stroke="#0F766E" stroke-width="2.5"/></svg>`};
 const bar=(l,v,m)=>`<div class="flex items-center gap-2 text-sm"><span class="w-40 shrink-0 truncate">${esc(l)}</span><div class="flex-1 bg-slate-100 rounded h-3"><div class="h-3 rounded bg-teal-700" style="width:${v/m*100}%"></div></div><b>${v}</b></div>`;
-$('rdr').innerHTML=`<div class="card p-5 flex items-center gap-4"><div class="relative w-12 h-12"><span class="ring absolute inset-0 rounded-full ${s.alerts.length?'bg-red-500':'bg-emerald-500'} opacity-60"></span><span class="absolute inset-3 rounded-full ${s.alerts.length?'bg-red-600':'bg-emerald-600'}"></span></div><div><h2 class="font-extrabold text-xl">${s.alerts.length?s.alerts.length+' active outbreak alert'+(s.alerts.length>1?'s':''):'No anomalies above baseline'}</h2><p class="text-sm text-slate-600">${s.total_encounters} anonymised encounters. Alert when 7-day count is at least double the 3-week baseline.</p></div></div>
+$('rdr').innerHTML=`${s.demo_rows?`<div class="sev Info">Includes ${s.demo_rows} synthetic demo records. ${me&&me.role==='admin'?'<button class="ghost text-xs" onclick="purge()">Remove demo data</button>':''}</div>`:''}<div class="card p-5 flex items-center gap-4"><div class="relative w-12 h-12"><span class="ring absolute inset-0 rounded-full ${s.alerts.length?'bg-red-500':'bg-emerald-500'} opacity-60"></span><span class="absolute inset-3 rounded-full ${s.alerts.length?'bg-red-600':'bg-emerald-600'}"></span></div><div><h2 class="font-extrabold text-xl">${s.alerts.length?s.alerts.length+' active outbreak alert'+(s.alerts.length>1?'s':''):'No anomalies above baseline'}</h2><p class="text-sm text-slate-600">${s.total_encounters} anonymised encounters. Alert when 7-day count is at least double the 3-week baseline.</p></div></div>
 ${s.alerts.map(a=>`<div class="sev ${a.severity}"><b>${esc(a.cluster)}</b>: ${a.recent_7d} cases in 7 days vs ${a.baseline_7d} baseline (${a.ratio}x). Hotspot: ${esc(a.hotspot_ward)}. Notify the district surveillance officer.</div>`).join('')}
 <div class="grid md:grid-cols-2 gap-4"><div class="card p-4"><h3 class="font-bold mb-2">14-day symptom cluster trends</h3>${names.map(n=>`<div class="mb-1"><div class="text-sm font-medium">${esc(n)}</div>${spark(s.trend[n])}</div>`).join('')}</div>
 <div class="card p-4 space-y-2"><h3 class="font-bold">Top ICD-10 codes</h3>${s.icd_top.map(([k,v])=>bar(k,v,s.icd_top[0][1])).join('')}<h3 class="font-bold pt-2">Cases by ward (7 days)</h3>${s.wards.map(([k,v])=>bar(k,v,s.wards[0][1])).join('')}<h3 class="font-bold pt-2">Top prescribed drug classes</h3>${s.drug_classes.map(([k,v])=>bar(k,v,s.drug_classes[0][1])).join('')||'<p class="text-sm text-slate-500">Run a prescription audit to populate.</p>'}</div></div>`}
-async function alog(){const d=await api('/audit-log');$('chain').innerHTML=d.chain_intact?'<span style="color:var(--green)">Hash chain verified</span>':'<span style="color:var(--red)">Chain broken</span>';
+async function alog(){const d=await api('/audit-log');if(me&&me.role==='admin')$('csvl').classList.remove('hidden');$('chain').innerHTML=d.chain_intact?'<span style="color:var(--green)">Hash chain verified</span>':'<span style="color:var(--red)">Chain broken</span>';
 $('alog').innerHTML=`<table class="w-full text-sm"><tr class="text-left"><th>#</th><th>Time (UTC)</th><th>Type</th><th>Input</th><th>Rule flags</th><th>By</th><th>Status</th></tr>${d.rows.map(r=>{const ru=JSON.parse(r.rules||'{}');return `<tr class="border-t align-top"><td>${r.id}</td><td>${r.ts.slice(5,16).replace('T',' ')}</td><td>${r.kind}</td><td class="max-w-xs truncate" title="${esc(r.input)}">${esc(r.input)}</td><td>${esc(ru.level||ru.risk||'')}${ru.flags||ru.findings?' ('+(ru.flags||ru.findings).length+')':''}</td><td>${esc(r.actor||'')}</td><td>${esc(r.status)} ${r.kind!=='sign-off'&&r.status.startsWith('Pending')?`<button class="ghost text-xs" onclick="sign(${r.id},'Approved')">Approve</button> <button class="ghost text-xs" onclick="sign(${r.id},'Rejected')">Reject</button>`:''}</td></tr>`}).join('')}</table>`}
 async function sign(id,dec){if(!confirm(`${dec} this record as ${me.name}?`))return;try{await api(`/audit-log/${id}/sign`,{decision:dec});alog()}catch(e){alert(e.message)}}
-</script></body></html>
+boot();</script></body></html>

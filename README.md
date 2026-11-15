@@ -56,3 +56,9 @@ Use /ping for keep-alive monitors (no database call, so a serverless Postgres li
 
 ## Deploy free on Vercel (with Neon)
 Needs DATABASE_URL (Neon pooled string). Import the repo in Vercel (Framework: Other), add env vars (DATABASE_URL, GEMINI_API_KEY, SECRET_KEY, ADMIN_EMAILS, RESEND_API_KEY, COOKIE_SECURE=1). vercel.json routes everything to api/index.py. Limits: serverless, so in-memory rate limits reset between requests, and Vercel Hobby is for non-commercial use.
+
+## Privacy and operations
+- Phone numbers, emails and long ID numbers are stripped from intake and prescription text before it is stored or sent to Gemini. Names are NOT removed: tell staff not to type patient names.
+- Rate limits are stored in the database, so they hold on Vercel/serverless.
+- Radar flags synthetic demo rows; admins can remove them (Radar tab) or set SEED_DEMO=0 before first run.
+- Admins can export audit metadata (no patient text) as CSV from the Audit tab.
