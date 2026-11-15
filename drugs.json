@@ -37,7 +37,7 @@
 "chloroquine":["Antimalarial (quinoline)", null, null, [], "Dose by chloroquine base: verify against malaria guideline"],
 "hydroxychloroquine":["Antimalarial (quinoline)", 400, null, ["plaquenil"], ""],
 "artemether-lumefantrine":["Antimalarial (ACT)", null, null, ["coartem", "artemether", "lonart", "amatem"], "Weight-banded regimen: verify against national malaria guideline"],
-"artesunate-amodiaquine":["Antimalarial (ACT)", null, null, ["artesunate amodiaquine"], "Weight-banded regimen: verify against national malaria guideline"],
+"artesunate-amodiaquine":["Antimalarial (ACT)", null, null, ["artesunate amodiaquine", "asaq", "coarsucam"], "Weight-banded regimen: verify against national malaria guideline"],
 "dihydroartemisinin-piperaquine":["Antimalarial (ACT)", null, null, ["dihydroartemisinin piperaquine", "p-alaxin", "eurartesim"], "Weight-banded regimen: verify against national malaria guideline"],
 "sulfadoxine-pyrimethamine":["Sulfonamide", null, null, ["sulfadoxine pyrimethamine", "fansidar"], "Usually a single-dose/IPTp regimen: verify schedule"],
 "fluconazole":["Azole antifungal", 400, 12, ["diflucan"], ""],

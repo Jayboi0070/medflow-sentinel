@@ -62,3 +62,12 @@ Needs DATABASE_URL (Neon pooled string). Import the repo in Vercel (Framework: O
 - Rate limits are stored in the database, so they hold on Vercel/serverless.
 - Radar flags synthetic demo rows; admins can remove them (Radar tab) or set SEED_DEMO=0 before first run.
 - Admins can export audit metadata (no patient text) as CSV from the Audit tab.
+
+## Dose checks added
+Artemether-lumefantrine is checked against WHO weight bands (needs the patient's weight; 80/480 tablets count as 4 x 20/120) and the standard twice-daily, 3-day course. Verify against your national malaria guideline.
+
+## Weight-band checks
+Artemether-lumefantrine, artesunate-amodiaquine, dihydroartemisinin-piperaquine, artesunate injectable, adult TB fixed-dose tablets, single TB drugs and gentamicin are checked against weight (needs the patient's weight). Tables are in main.py (WB, TBW). A pharmacist must verify them against national guidelines before clinical use.
+
+## App shell
+app.css gives both pages a native-app look: bottom tab bar on phones (side rail on desktop), sticky header, dark mode, splash screen, progress bar. Home tab shows today's numbers (/overview).

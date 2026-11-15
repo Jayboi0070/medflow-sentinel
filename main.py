@@ -10,7 +10,7 @@ import secrets, hmac, smtplib
 from email.message import EmailMessage
 from fastapi import FastAPI, HTTPException, Request, Response, Depends, BackgroundTasks
 from fastapi.responses import FileResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 load_dotenv()
 BASE = Path(__file__).parent
@@ -61,6 +61,9 @@ KB = json.loads((BASE / "drugs.json").read_text(encoding="utf-8"))  # editable f
 FORM = {k: dict(name=k, cls=v[0], adult=v[1], ped=v[2], alias=v[3], note=v[4]) for k, v in KB["drugs"].items()}
 INTER = [tuple(x) for x in KB["interactions"]]
 LASA = KB["lookalikes"]
+# Weight-band tables (verify against the national guideline). WB: (min_kg, artemisinin mg per dose) bands + max kg. TBW: mg/kg/day range.
+WB = {"artesunate-amodiaquine": ([(4.5, 25), (9, 50), (18, 100), (36, 200)], 999), "dihydroartemisinin-piperaquine": ([(5, 10), (7, 20), (13, 40), (24, 80), (36, 120), (75, 160)], 100)}
+TBW = {"isoniazid": (4, 6), "rifampicin": (8, 12), "pyrazinamide": (20, 30), "ethambutol": (15, 25)}
 ORDER = sorted(FORM.values(), key=lambda d: -len(d["name"]))  # longest first so esomeprazole is not read as omeprazole
 ALLERGY = {"penicillin": "Penicillin", "sulfa": "Sulfonamide", "sulpha": "Sulfonamide", "nsaid": "NSAID", "aspirin": "NSAID", "ibuprofen": "NSAID", "quinolone": "Fluoroquinolone", "macrolide": "Macrolide", "cephalosporin": "Cephalosporin", "tetracycline": "Tetracycline"}
 ICON = {"Morning": "\u2600\ufe0f", "Afternoon": "\U0001F324\ufe0f", "Evening": "\U0001F305", "Night": "\U0001F319"}
@@ -234,10 +237,10 @@ def verify(req: Verify, response: Response):
 
 @app.get("/auth/me")
 def me(request: Request):
-    if not AUTH_ON: return {"email": "local@dev", "name": "Local dev", "role": "admin", "status": "approved"}
+    if not AUTH_ON: return {"email": "local@dev", "name": "Local dev", "role": "admin", "status": "approved", "clinic": os.getenv("CLINIC_NAME", "")}
     row = session_row(request)
     if not row: raise HTTPException(401, "Please sign in")
-    return {k: row[k] for k in ("email", "name", "role", "status")}
+    return {**{k: row[k] for k in ("email", "name", "role", "status")}, "clinic": os.getenv("CLINIC_NAME", "")}
 
 @app.post("/auth/logout")
 def logout(request: Request, response: Response):
@@ -257,7 +260,7 @@ def admin_set(email: str, action: str, a=Depends(admin)):
 
 # ---------------------------------------------------------------- Module 1: triage + SOAP
 class Intake(BaseModel):
-    text: str
+    text: str = Field(max_length=6000)
     ward: str = "Unspecified"
     age: int | None = None
 
@@ -312,7 +315,7 @@ def analyze_intake(req: Intake, bg: BackgroundTasks, u=Depends(user)):
 
 # ---------------------------------------------------------------- Module 2: pharmacy auditor
 class Rx(BaseModel):
-    prescription: str
+    prescription: str = Field(max_length=4000)
     age: int
     weight_kg: float | None = None
     allergies: str = ""
@@ -362,8 +365,44 @@ def _audit(req: Rx, actor, store, use_llm=True):
         if not d: add("Amber", "Formulary", f"'{i['raw']}' not recognised in formulary: manual verification required."); continue
         if d["note"]: add("Amber", "Note", f"{d['name'].title()}: {d['note']}.")
         if i.get("prn"): add("Amber", "PRN", f"{d['name'].title()}: 'as needed' use. Confirm the maximum number of doses per day.")
+        if d["name"] == "artemether-lumefantrine":   # WHO weight bands, in 20/120 mg tablets per dose; 80/480 (DS) tablets count as 4
+            tabs, w, raw = (i.get("qty") or 1) * (4 if re.search(r"80\s*/\s*480|\b80\s*mg", i["raw"].lower()) else 1), req.weight_kg, i["raw"]
+            if not w: add("Amber", "Weight band", "Artemether-lumefantrine is dosed by weight: enter the patient's weight to verify the number of tablets.")
+            elif w < 5: add("Red", "Weight band", "Under 5 kg: outside the standard regimen. Specialist advice needed.")
+            else:
+                want = 1 if w < 15 else 2 if w < 25 else 3 if w < 35 else 4
+                if tabs != want: add("Red" if tabs > want or abs(tabs - want) >= 2 else "Amber", "Weight band", f"{tabs:g} tablets (20/120 equivalent) per dose, but the WHO band for {w:g} kg is {want}. Check the dose.")
+            if i.get("freq_per_day") not in (None, 2) or i.get("duration_days") not in (None, 3): add("Amber", "Regimen", "Standard artemether-lumefantrine course is twice daily for 3 days (6 doses). Check the schedule.")
+        if d["name"] in WB:   # once-daily x 3-day ACTs, dosed by weight band
+            bands, maxw = WB[d["name"]]; w = req.weight_kg
+            pr = re.findall(r"(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)", i["raw"]); got = min(float(pr[0][0]), float(pr[0][1])) * (i.get("qty") or 1) if pr else None
+            if not w: add("Amber", "Weight band", f"{d['name'].title()} is dosed by weight: enter the patient's weight.")
+            elif w < bands[0][0] or w > maxw: add("Red", "Weight band", f"{w:g} kg is outside the licensed weight range for this product. Specialist advice needed.")
+            elif got is None: add("Amber", "Weight band", "State the tablet strength (e.g. 100/270) so the dose can be checked against the weight band.")
+            else:
+                want = [a for m, a in bands if w >= m][-1]
+                if abs(got - want) > 0.01: add("Red" if got > want else "Amber", "Weight band", f"{got:g} mg of the artemisinin component per dose, but the band for {w:g} kg is {want:g} mg. Check the dose.")
+            if i.get("freq_per_day") not in (None, 1) or i.get("duration_days") not in (None, 3): add("Amber", "Regimen", "Standard course is once daily for 3 days. Check the schedule.")
+        if d["name"] == "artesunate" and req.weight_kg and i.get("strength_mg"):   # injectable: 2.4 mg/kg per dose (3 mg/kg under 20 kg)
+            per, want = i["strength_mg"], (3 if req.weight_kg < 20 else 2.4) * req.weight_kg
+            if per > want * 1.25: add("Red", "Weight band", f"Artesunate {per:g} mg per dose is above the usual {want:.0f} mg for {req.weight_kg:g} kg.")
+            elif per < want * 0.75: add("Amber", "Weight band", f"Artesunate {per:g} mg per dose is below the usual {want:.0f} mg for {req.weight_kg:g} kg.")
+        if d["name"] == "rifampicin-isoniazid-pyrazinamide-ethambutol":   # WHO adult 150/75/400/275 FDC: tablets per day by weight
+            w, tabs = req.weight_kg, (i.get("qty") or 1) * (i.get("freq_per_day") or 1)
+            if not w: add("Amber", "Weight band", "TB fixed-dose tablets are dosed by weight: enter the patient's weight.")
+            elif w < 30: add("Amber", "Weight band", "Under 30 kg: use paediatric TB dosing from the national guideline.")
+            else:
+                want = 2 if w < 38 else 3 if w < 55 else 4 if w < 71 else 5
+                if tabs != want: add("Red" if tabs > want else "Amber", "Weight band", f"{tabs:g} tablets per day, but the WHO adult band for {w:g} kg is {want}. Check the dose.")
+            if i.get("duration_days") and not 50 <= i["duration_days"] <= 64: add("Amber", "Regimen", "The intensive phase is usually 2 months (about 56 days). Check the duration.")
         if not i["strength_mg"] or not i["freq_per_day"]: add("Amber", "Completeness", f"{d['name'].title()}: strength or frequency missing; cannot verify daily dose."); continue
         daily = i["strength_mg"] * i["freq_per_day"]; i["daily_mg"] = daily
+        if d["name"] in TBW or d["name"] == "gentamicin":   # single TB drugs and gentamicin: mg/kg/day
+            lo, hi = TBW.get(d["name"], (4, 7)); w = req.weight_kg
+            if req.age < 12: add("Amber", "Weight band", f"{d['name'].title()}: paediatric dosing differs. Use the national guideline.")
+            elif not w: add("Amber", "Weight band", f"{d['name'].title()} is dosed by weight: enter the patient's weight.")
+            elif daily > hi * w * 1.15: add("Red", "Weight band", f"{d['name'].title()} {daily:g} mg/day is above the usual {hi} mg/kg/day for {w:g} kg.")
+            elif daily < lo * w * 0.85: add("Amber", "Weight band", f"{d['name'].title()} {daily:g} mg/day is below the usual {lo} mg/kg/day for {w:g} kg.")
         if req.age < 12 and d["ped"] and req.weight_kg:
             lim = d["ped"] * req.weight_kg
             if daily > lim: add("Red", "Dose", f"{d['name'].title()} {daily:g} mg/day exceeds paediatric max {lim:g} mg/day ({d['ped']} mg/kg x {req.weight_kg:g} kg).")
@@ -503,7 +542,7 @@ def family_check(req: FamilyReq, request: Request):
     W, seen = [], set()
     for f in r["findings"]:
         if f["severity"] == "Info": continue
-        t = "The amount or how often may be wrong. Ask a pharmacist to check." if f["category"] in ("Dose", "Completeness", "Geriatric", "Note") else f["message"]
+        t = "The amount or how often may be wrong. Ask a pharmacist to check." if f["category"] in ("Dose", "Completeness", "Geriatric", "Note", "Weight band", "Regimen") else f["message"]
         if t not in seen: seen.add(t); W.append({"level": "stop" if f["severity"] == "Red" else "check", "text": t})
     tr = False
     if req.lang in LANGS and GKEY:   # machine translation of the plain-language texts; falls back to English on any failure
@@ -525,7 +564,8 @@ CASES = [
  (3, "Allergy at the counter", "Mr Bello, 25, once got a rash from penicillin.", "Amoxicillin 500mg TDS x 5 days", 25, None, "penicillin", "Amoxicillin is a penicillin. Always say your allergies at every visit."),
  (4, "Malaria visit", "Chika, 29, has malaria and a headache.", "Artemether-lumefantrine 80mg BD x 3 days\nParacetamol 500mg TDS x 3 days", 29, None, "", "Some malaria medicines are given in weight bands, so the pharmacist double-checks."),
  (5, "Two painkillers", "Emeka, 40, has back pain and receives two tablets.", "Ibuprofen 400mg TDS x 5 days\nDiclofenac 50mg TDS x 5 days", 40, None, "", "Both are NSAIDs. Two from the same family do not help more but raise stomach and kidney risk."),
- (6, "A clean prescription", "Aunty Ada, 55, takes tablets for blood pressure and diabetes.", "Amlodipine 5mg OD x 30 days\nMetformin 500mg BD x 30 days", 55, None, "", "Most prescriptions are fine, and checking is still good practice. Metformin and metronidazole sound alike: read names carefully.")]
+ (6, "A clean prescription", "Aunty Ada, 55, takes tablets for blood pressure and diabetes.", "Amlodipine 5mg OD x 30 days\nMetformin 500mg BD x 30 days", 55, None, "", "Most prescriptions are fine, and checking is still good practice. Metformin and metronidazole sound alike: read names carefully."),
+ (7, "Coartem for a small child", "Ada is 4 years old and weighs 12 kg. She has malaria.", "Artemether-lumefantrine 20/120mg 4 tabs BD x 3 days", 4, 12, "", "Malaria tablets for children are given by weight band. At 12 kg the dose is 1 tablet, so 4 tablets would be an overdose.")]
 CASES = [dict(zip(("id", "title", "story", "prescription", "age", "weight_kg", "allergies", "lesson"), c), current_meds="") for c in CASES]
 
 @app.get("/classroom/cases")
@@ -546,6 +586,22 @@ def manifest(): return JSONResponse({"name": "MedFlow Sentinel", "short_name": "
 def icon(size: int):
     if size not in (192, 512): raise HTTPException(404, "Not found")
     return FileResponse(BASE / f"icon-{size}.png")
+
+@app.get("/app.css")
+def app_css(): return FileResponse(BASE / "app.css", media_type="text/css", headers={"Cache-Control": "public, max-age=300"})
+
+@app.get("/overview")
+def overview(u=Depends(user)):
+    """Today-at-a-glance numbers for the Home tab (last 24 h)."""
+    c = db(); rows = [dict(r) for r in c.execute("SELECT id,kind,rules FROM audit WHERE ts>? ORDER BY id", ((now() - dt.timedelta(hours=24)).isoformat(),))]
+    signed = {r["ref"] for r in c.execute("SELECT ref FROM audit WHERE kind='sign-off' AND ref IS NOT NULL")}; c.close()
+    tri, rx, pend = Counter(), Counter(), 0
+    for r in rows:
+        ru = json.loads(r["rules"] or "{}")
+        if r["kind"] == "triage": tri[ru.get("level")] += 1
+        if r["kind"] == "prescription": rx[ru.get("risk")] += 1
+        if r["kind"] in ("triage", "prescription") and r["id"] not in signed: pend += 1
+    return {"triage": dict(tri), "rx": dict(rx), "pending": pend, "alerts": len(surveillance_stats(u)["alerts"])}
 
 @app.get("/family")
 def family_page(): return FileResponse(BASE / "family.html")
