@@ -637,6 +637,28 @@ def report_pdf(rid: int, u=Depends(user)):
 @app.get("/app.css")
 def app_css(): return FileResponse(BASE / "app.css", media_type="text/css", headers={"Cache-Control": "public, max-age=300"})
 
+@app.get("/queue")
+def queue(u=Depends(user)):
+    """Today's triage list: unsigned first, most urgent first."""
+    c = db(); rows = [dict(r) for r in c.execute("SELECT id,ts,ai FROM audit WHERE kind='triage' AND ts>? ORDER BY id DESC", ((now() - dt.timedelta(hours=24)).isoformat(),))]
+    signed = {r["ref"] for r in c.execute("SELECT ref FROM audit WHERE kind='sign-off' AND ref IS NOT NULL")}; c.close()
+    rank, out = {"Emergency": 0, "Urgent": 1, "Routine": 2}, []
+    for r in rows:
+        res = json.loads(r["ai"] or "{}").get("result") or {}
+        out.append({"id": r["id"], "ts": r["ts"], "level": res.get("triage", "?"), "cc": (res.get("soap", {}).get("S", "") or "")[:90], "signed": r["id"] in signed})
+    return sorted(out, key=lambda x: (x["signed"], rank.get(x["level"], 3), -x["id"]))[:30]
+
+@app.get("/drug")
+def drug(q: str, weight: float | None = None, u=Depends(user)):
+    """Formulary lookup with interactions and, if a weight is given, the paediatric daily CEILING (not a recommended dose)."""
+    ql = q.lower().strip()
+    d = find_drug(ql) or (next((x for x in ORDER if ql in x["name"] or any(ql in a for a in x["alias"])), None) if len(ql) >= 3 else None)
+    if not d: raise HTTPException(404, "Not in the formulary. Check the spelling or ask a pharmacist.")
+    own = (d["name"], d["cls"])
+    ints = [{"with": b if a in own else a, "severity": sev, "note": msg} for a, b, sev, msg in INTER if a in own or b in own]
+    return {"name": d["name"].replace("-", " ").title(), "class": d["cls"], "adult_max_mg_day": d["adult"], "paediatric_max_mg_kg_day": d["ped"],
+            "paediatric_ceiling_mg_day": round(d["ped"] * weight) if d["ped"] and weight else None, "note": d["note"], "use": use_for(d["cls"]), "interactions": ints}
+
 @app.get("/overview")
 def overview(u=Depends(user)):
     """Today-at-a-glance numbers for the Home tab (last 24 h)."""

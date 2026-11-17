@@ -81,3 +81,6 @@ Voice dictation for intake (browser speech recognition; audio is processed by th
 ## PDF reports and offline mode
 - /report/<id>.pdf builds a letterhead PDF (CLINIC_NAME) from the audit record, with sign-off status and the record's hash reference. Needs reportlab (in requirements.txt). Records made before this version have no PDF.
 - The app installs and opens offline (service worker caches the shell, never private data). Offline triage notes are saved on the device, shown with a keyword emergency check, and analysed automatically when the connection returns.
+
+## More features
+Home: live triage queue (unsigned first, most urgent first). Pharmacy: drug lookup with interactions and paediatric ceiling by weight. Results: Add reminders downloads a calendar file with the dose times. Layout fix: cards can no longer exceed the screen width.
