@@ -289,9 +289,11 @@ def analyze_intake(req: Intake, bg: BackgroundTasks, u=Depends(user)):
     duration = (ai or {}).get("duration") or (f"{dur[1]} {dur[2]}(s)" if dur else "not stated")
     flags = [f"Red flag: {k}" for k, p in RED.items() if re.search(p, low)]
     if v.get("SpO2", 100) < 92: flags.append(f"Red flag: SpO2 {int(v['SpO2'])}% (<92%)")
-    if v.get("_sbp", 120) < 90: flags.append(f"Red flag: systolic BP {v['_sbp']} (<90)")
-    if v.get("HR", 80) > 130: flags.append(f"Red flag: HR {int(v['HR'])} (>130)")
-    if v.get("RR", 16) > 30: flags.append(f"Red flag: RR {int(v['RR'])} (>30)")
+    ag = req.age if req.age is not None else 30   # age-specific limits: children differ from adults (verify against your paediatric triage guideline)
+    sbp_lo, hr_hi, rr_hi = (70 + 2 * ag if ag < 12 else 90), (180 if ag < 5 else 150 if ag < 12 else 130), (50 if ag < 5 else 40 if ag < 12 else 30)
+    if v.get("_sbp", 200) < sbp_lo: flags.append(f"Red flag: systolic BP {v['_sbp']} (<{sbp_lo} for age {ag})")
+    if v.get("HR", 80) > hr_hi: flags.append(f"Red flag: HR {int(v['HR'])} (>{hr_hi} for age {ag})")
+    if v.get("RR", 16) > rr_hi: flags.append(f"Red flag: RR {int(v['RR'])} (>{rr_hi} for age {ag})")
     urg = [f"Urgent: {k}" for k, p in URG.items() if re.search(p, low)]
     if v.get("Temp", 37) >= 39.5: urg.append(f"Urgent: Temp {v['Temp']}C (>=39.5)")
     if v.get("SpO2", 100) < 95 and not flags: urg.append("Urgent: SpO2 <95%")
@@ -310,7 +312,7 @@ def analyze_intake(req: Intake, bg: BackgroundTasks, u=Depends(user)):
     out = {"triage": level, "red_flags": flags + urg, "soap": soap, "icd10": icd, "vitals": vit, "cluster": cluster, "extraction_source": src}
     c = db(); c.execute("INSERT INTO surv(ts,ward,cluster,icd,symptoms,drugs) VALUES(?,?,?,?,?,?)", (now().isoformat(), req.ward, cluster, cicd or "", ",".join(syms), "")); c.commit(); c.close()
     check_alerts() if os.getenv("VERCEL") else bg.add_task(check_alerts)   # serverless may freeze after the response, so run inline there
-    out["audit_id"] = log("triage", t, {"extraction": src, "symptoms": syms, "vitals": vit}, {"level": level, "flags": flags + urg}, actor=u["email"])
+    out["audit_id"] = log("triage", t, {"extraction": src, "symptoms": syms, "vitals": vit, "result": dict(out)}, {"level": level, "flags": flags + urg}, actor=u["email"])
     return out
 
 # ---------------------------------------------------------------- Module 2: pharmacy auditor
@@ -438,10 +440,10 @@ def _audit(req: Rx, actor, store, use_llm=True):
         lines = [f"- {i['drug'].title()} {i['strength_mg']:g} mg" + (f" ({i['qty']:g} tablets)" if i.get("qty", 1) != 1 else "") + (f" (for {i['duration_days']} days)" if i["duration_days"] else "") for i in items if i["drug"] and i["freq_per_day"] and s in slots.get(i["freq_per_day"], [])]
         if lines: msg += [ICON[s] + " *" + s + "*"] + lines + [""]
     msg += ["Take with water; finish the full course unless your pharmacist says otherwise.", "Stop and call us if you get rash, swelling, or trouble breathing.", "_Reviewed by your pharmacist. Questions? Reply here._"]
-    out = {"risk": risk, "score": score, "findings": F, "parsed": items, "whatsapp": "\n".join(msg), "clearance": {"Green": "Cleared for dispensing", "Amber": "Pharmacist review required", "Red": "HOLD: do not dispense until prescriber contacted"}[risk]}
+    out = {"risk": risk, "score": score, "findings": F, "parsed": items, "counselling": [{"name": FORM[i["drug"]]["name"].replace("-", " ").title(), "use": use_for(FORM[i["drug"]]["cls"]), "tips": tips_for(FORM[i["drug"]]["cls"])} for i in items if i["drug"]], "whatsapp": "\n".join(msg), "clearance": {"Green": "Cleared for dispensing", "Amber": "Pharmacist review required", "Red": "HOLD: do not dispense until prescriber contacted"}[risk]}
     if not store: return out
     c = db(); c.execute("INSERT INTO surv(ts,ward,cluster,icd,symptoms,drugs) VALUES(?,?,?,?,?,?)", (now().isoformat(), req.ward, "Rx only", "", "", ",".join(sorted({d['cls'] for d in rx})))); c.commit(); c.close()
-    out["audit_id"] = log("prescription", req.prescription, {"parsed": items, "llm_used": bool(llm)}, {"risk": risk, "findings": F}, actor=actor)
+    out["audit_id"] = log("prescription", req.prescription, {"parsed": items, "llm_used": bool(llm), "result": dict(out)}, {"risk": risk, "findings": F}, actor=actor)
     return out
 
 # ---------------------------------------------------------------- Module 2b: prescription scanner (vision transcription only)
@@ -521,6 +523,15 @@ USE = [(("Analgesic",), "Eases pain and brings down fever."), (("NSAID",), "Ease
  (("Antiretroviral",), "HIV treatment. Must be taken every day without missing."), (("Antitubercular",), "TB treatment. A long course: never stop early."), (("Xanthine", "PDE5"), "Prescribed for a specific condition. Ask the pharmacist.")]
 def use_for(cls): return next((t for keys, t in USE if cls.startswith(keys)), "Ask the pharmacist what this is for.")
 
+TIPS = [(("Penicillin", "Cephalosporin", "Macrolide", "Fluoroquinolone", "Tetracycline", "Nitroimidazole", "Sulfonamide", "Nitrofuran", "Lincosamide"), "Finish the full course. Stop and get help for a rash, swelling of the face or trouble breathing."),
+ (("NSAID",), "Take with food. Stop and report black stools or stomach pain. Avoid in pregnancy, ulcers or kidney disease unless the doctor says so."), (("Analgesic",), "Do not take other medicines that contain paracetamol on the same day."),
+ (("Antimalarial",), "Take with a fatty meal or milk. Repeat the dose if vomited within 30 minutes. Finish every dose."), (("Antitubercular",), "Take every day, ideally on an empty stomach. Never stop early. Report yellow eyes, dark urine or vomiting."),
+ (("Antiretroviral",), "Take every day at the same time and never run out. Report a rash or yellow eyes."), (("ACE",), "Report a dry cough that will not go away, or swelling of the lips or face."),
+ (("Sulfonylurea", "Insulin"), "Eat regularly. Learn the signs of low blood sugar: sweating, shaking, confusion. Carry sugar."), (("Anticoagulant", "Antiplatelet"), "Report any bleeding or black stools. Do not start any other medicine without asking."),
+ (("Opioid", "Benzodiazepine", "Antihistamine"), "May cause drowsiness. Do not drive or use machines."), (("Statin",), "Report unexplained muscle pain or weakness."), (("Biguanide",), "Take with meals."),
+ (("PPI",), "Take before the first meal of the day."), (("Corticosteroid",), "Take with food. Do not stop suddenly unless told.")]
+def tips_for(cls): return next((t for keys, t in TIPS if cls.startswith(keys)), "Ask the pharmacist if you are unsure how to take it.")
+
 class FamilyReq(BaseModel):
     medicines: str
     age_group: str = "adult"      # "child" (under 12) or "adult"
@@ -587,6 +598,42 @@ def icon(size: int):
     if size not in (192, 512): raise HTTPException(404, "Not found")
     return FileResponse(BASE / f"icon-{size}.png")
 
+@app.get("/sw.js")
+def service_worker(): return FileResponse(BASE / "sw.js", media_type="application/javascript", headers={"Cache-Control": "no-cache"})
+
+@app.get("/report/{rid}.pdf")
+def report_pdf(rid: int, u=Depends(user)):
+    """Letterhead PDF rebuilt from the audit record, with sign-off status and the record's hash-chain reference."""
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.colors import HexColor
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table
+    except ImportError: raise HTTPException(503, "PDF engine not installed: add reportlab to requirements.txt.")
+    from xml.sax.saxutils import escape
+    import io
+    c = db(); r = c.execute("SELECT * FROM audit WHERE id=? AND kind IN ('triage','prescription')", (rid,)).fetchone()
+    sg = c.execute("SELECT ts,input,status FROM audit WHERE kind='sign-off' AND ref=? ORDER BY id DESC LIMIT 1", (rid,)).fetchone(); c.close()
+    res = json.loads(r["ai"] or "{}").get("result") if r else None
+    if not res: raise HTTPException(404, "No printable result for this record (older records have none).")
+    st = getSampleStyleSheet(); P = lambda t, s="BodyText": Paragraph(escape(str(t)), st[s]); B = lambda t: Paragraph("<b>%s</b>" % escape(str(t)), st["BodyText"])
+    lvl = res.get("triage") or res.get("risk"); hx = {"Emergency": "#C62828", "Red": "#C62828", "Urgent": "#B7791F", "Amber": "#B7791F"}.get(lvl, "#2F855A")
+    meta = [["Record", f"#{rid} ({r['kind']})"], ["Created (UTC)", r["ts"]], ["Prepared by", r["actor"] or "-"],
+            ["Sign-off", f"{sg['status']}: {sg['input'].replace('Clinician: ', '')} at {sg['ts']}" if sg else "Pending clinician sign-off"]]
+    story = [P(os.getenv("CLINIC_NAME") or "MedFlow Sentinel", "Title"), P("Clinical decision support. Requires licensed clinician sign-off.", "Italic"), Spacer(1, 8),
+             Table([[B(a), P(b)] for a, b in meta], colWidths=[90, 400], style=[("GRID", (0, 0), (-1, -1), .25, HexColor("#b8c9c6")), ("VALIGN", (0, 0), (-1, -1), "TOP")]), Spacer(1, 10)]
+    if r["kind"] == "triage":
+        story += [Paragraph(f'<font color="{hx}"><b>Triage: {escape(str(lvl))}</b></font>', st["Heading2"]), P("Red flags: " + ("; ".join(res.get("red_flags") or []) or "none")), Paragraph("SOAP note", st["Heading3"])]
+        story += [P(f"{k}: {res['soap'][k]}") for k in "SOAP"] + [Paragraph("Suggested ICD-10 (needs clinician confirmation)", st["Heading3"]), P("; ".join(f"{i['code']} {i['label']}" for i in res.get("icd10", [])) or "none")]
+    else:
+        story += [Paragraph(f'<font color="{hx}"><b>Pharmacist Safety Clearance: {escape(str(lvl))} ({res["score"]}/100)</b></font>', st["Heading2"]), P(res["clearance"]), Paragraph("Findings", st["Heading3"])]
+        story += [P(f"[{f['severity']}] {f['category']}: {f['message']}") for f in res["findings"]] or [P("No rule violations found.")]
+        story += [Paragraph("Prescription as parsed", st["Heading3"])] + [P(i["raw"]) for i in res["parsed"]] + [Paragraph("Counselling points", st["Heading3"])] + [P(f"{k['name']}: {k['tips']}") for k in res.get("counselling", [])]
+    story += [Spacer(1, 30), Table([["Clinician signature", "Licence no.", "Date"]], colWidths=[180, 150, 150], style=[("LINEABOVE", (0, 0), (-1, 0), .5, HexColor("#000000"))]), Spacer(1, 14),
+              P(f"Integrity reference: {r['hash'][:24]} (SHA-256 audit chain, record #{rid}).", "Italic")]
+    buf = io.BytesIO(); SimpleDocTemplate(buf, pagesize=A4, leftMargin=40, rightMargin=40, topMargin=40, bottomMargin=40, title=f"MedFlow record {rid}").build(story)
+    return Response(buf.getvalue(), media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="medflow-{rid}.pdf"'})
+
 @app.get("/app.css")
 def app_css(): return FileResponse(BASE / "app.css", media_type="text/css", headers={"Cache-Control": "public, max-age=300"})
 
@@ -601,7 +648,10 @@ def overview(u=Depends(user)):
         if r["kind"] == "triage": tri[ru.get("level")] += 1
         if r["kind"] == "prescription": rx[ru.get("risk")] += 1
         if r["kind"] in ("triage", "prescription") and r["id"] not in signed: pend += 1
-    return {"triage": dict(tri), "rx": dict(rx), "pending": pend, "alerts": len(surveillance_stats(u)["alerts"])}
+    pu = 0
+    if u["role"] == "admin":
+        c = db(); pu = c.execute("SELECT COUNT(*) AS n FROM users WHERE status='pending'").fetchone()["n"]; c.close()
+    return {"triage": dict(tri), "rx": dict(rx), "pending": pend, "pending_users": pu, "alerts": len(surveillance_stats(u)["alerts"])}
 
 @app.get("/family")
 def family_page(): return FileResponse(BASE / "family.html")
@@ -615,6 +665,24 @@ def admin_code(email: str, a=Depends(admin)):
               (email, sha(email + code), (now() + dt.timedelta(minutes=10)).isoformat()))
     c.commit(); c.close(); log("admin", f"issued sign-in code for {email}", {}, {}, "Done", None, actor=a["email"])
     return {"code": code, "expires_minutes": 10}
+
+@app.get("/admin/diagnostics")
+def diagnostics(a=Depends(admin)):
+    """One-tap health check of the whole deployment, so problems are visible without reading server logs."""
+    out = []
+    add = lambda name, ok, detail="": out.append({"name": name, "ok": bool(ok), "detail": detail})
+    try: c = db(); c.execute("SELECT 1").fetchone(); c.close(); add("Database", True, "Postgres (persistent)" if PG else "SQLite: data is lost on Vercel/Render restarts, set DATABASE_URL")
+    except Exception as e: add("Database", False, type(e).__name__)
+    if PG is False: out[-1]["ok"] = False
+    if GKEY: r = llm_json('Return JSON {"ok": true}', timeout=15); add("Gemini", r, f"model {GMODEL} answered" if r else (LLM["err"] or "no response"))
+    else: add("Gemini", False, "GEMINI_API_KEY is not set (scanning and AI reading are off; safety rules still work)")
+    add("Email codes", os.getenv("RESEND_API_KEY") or os.getenv("GMAIL_USER") or DEV, "Resend" if os.getenv("RESEND_API_KEY") else "Gmail SMTP" if os.getenv("GMAIL_USER") else "not configured: use Get code in the Team tab")
+    add("SECRET_KEY", os.getenv("SECRET_KEY"), "set" if os.getenv("SECRET_KEY") else "not set: codes and sessions break when the server restarts")
+    add("Admin emails", ADMINS, f"{len(ADMINS)} admin email(s)" if ADMINS else "ADMIN_EMAILS is empty")
+    add("Login required", AUTH_ON, "on" if AUTH_ON else "AUTH_DISABLED=1: turn this off in production")
+    add("Secure cookies", os.getenv("COOKIE_SECURE") == "1" or SAMESITE == "none", "on" if os.getenv("COOKIE_SECURE") == "1" else "set COOKIE_SECURE=1 on https hosts")
+    add("Outbreak alert webhook", os.getenv("ALERT_WEBHOOK_URL") or os.getenv("ALERT_EMAILS"), "configured" if (os.getenv("ALERT_WEBHOOK_URL") or os.getenv("ALERT_EMAILS")) else "optional: not set")
+    return out
 
 @app.post("/admin/purge-demo")
 def purge_demo(a=Depends(admin)):

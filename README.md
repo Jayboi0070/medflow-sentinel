@@ -71,3 +71,13 @@ Artemether-lumefantrine, artesunate-amodiaquine, dihydroartemisinin-piperaquine,
 
 ## App shell
 app.css gives both pages a native-app look: bottom tab bar on phones (side rail on desktop), sticky header, dark mode, splash screen, progress bar. Home tab shows today's numbers (/overview).
+
+## Admin system check
+Team tab > Run check: tests the database, Gemini, email, secrets and cookie settings in one tap. Triage red flags now use age-specific limits for BP, heart rate and breathing rate (children under 12): verify against your paediatric guideline.
+
+## Clinic workflow extras
+Voice dictation for intake (browser speech recognition; audio is processed by the browser vendor, so do not say patient names), WhatsApp referral note from a triage result, counselling points for each medicine, patient sheet with tips, and audit-log search.
+
+## PDF reports and offline mode
+- /report/<id>.pdf builds a letterhead PDF (CLINIC_NAME) from the audit record, with sign-off status and the record's hash reference. Needs reportlab (in requirements.txt). Records made before this version have no PDF.
+- The app installs and opens offline (service worker caches the shell, never private data). Offline triage notes are saved on the device, shown with a keyword emergency check, and analysed automatically when the connection returns.

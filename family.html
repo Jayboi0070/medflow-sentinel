@@ -94,4 +94,5 @@ const t=k=>(T[L]&&T[L][k])||T.en[k];
 function setLang(l){L=l;try{localStorage.setItem('lang',l)}catch(e){}$('lang').value=l;document.querySelectorAll('[data-i]').forEach(e=>e.textContent=t(e.dataset.i));document.documentElement.lang=l==='pcm'?'en':l}
 function speak(){speechSynthesis.cancel();const u=new SpeechSynthesisUtterance($('res').innerText);u.lang={pcm:'en-NG',yo:'yo',ha:'ha',ig:'ig'}[L]||'en-NG';speechSynthesis.speak(u)}
 setLang(L);
+if('serviceWorker' in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});
 </script></body></html>
