@@ -84,3 +84,9 @@ Voice dictation for intake (browser speech recognition; audio is processed by th
 
 ## More features
 Home: live triage queue (unsigned first, most urgent first). Pharmacy: drug lookup with interactions and paediatric ceiling by weight. Results: Add reminders downloads a calendar file with the dose times. Layout fix: cards can no longer exceed the screen width.
+
+## Scheduled outbreak scanning
+Set CRON_KEY in the environment, then point a free scheduler (cron-job.org or UptimeRobot) at https://YOUR-APP/cron/scan?key=CRON_KEY every 15 minutes. Each scan checks real (non-demo) data, logs new alerts in the audit trail and notifies ALERT_WEBHOOK_URL / ALERT_EMAILS. Opening the Home tab also scans if the last scan is over 10 minutes old. Radar > Scan now runs one manually.
+
+## If sign-in codes do not arrive
+1. Resend free test mode only delivers to the Resend account owner's address. 2. Set GMAIL_USER + GMAIL_APP_PASSWORD (Google 2-Step Verification > App passwords): MedFlow tries Resend first, then Gmail, and Gmail can email anyone. 3. Set RECOVERY_KEY (16+ letters/numbers); admins can enter it on the sign-in screen (I already have a code) instead of the emailed code.

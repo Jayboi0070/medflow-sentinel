@@ -181,14 +181,22 @@ def admin(u=Depends(user)):
 
 def send_code(to, code, subject="Your MedFlow sign-in code", body=None):
     body = body or f"Your MedFlow Sentinel sign-in code is {code}. It expires in 10 minutes. If you did not request it, ignore this email."
-    if os.getenv("RESEND_API_KEY"):   # HTTPS email API: works where SMTP ports are blocked
-        requests.post("https://api.resend.com/emails", headers={"Authorization": "Bearer " + os.environ["RESEND_API_KEY"]}, timeout=15, json={
-            "from": os.getenv("MAIL_FROM", "MedFlow <onboarding@resend.dev>"), "to": [to], "subject": subject, "text": body}).raise_for_status()
-    elif os.getenv("GMAIL_USER"):     # Gmail SMTP with an app password
-        m = EmailMessage(); m["From"], m["To"], m["Subject"] = os.environ["GMAIL_USER"], to, subject; m.set_content(body)
-        with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as sm: sm.starttls(); sm.login(os.environ["GMAIL_USER"], os.environ["GMAIL_APP_PASSWORD"]); sm.send_message(m)
-    elif DEV: print(f"[DEV] sign-in code for {to}: {code}")
-    else: raise RuntimeError("no mail provider configured")
+    errs = []
+    if os.getenv("RESEND_API_KEY"):   # HTTPS email API. In free test mode Resend only delivers to the account owner's address.
+        try:
+            r = requests.post("https://api.resend.com/emails", headers={"Authorization": "Bearer " + os.environ["RESEND_API_KEY"]}, timeout=15,
+                              json={"from": os.getenv("MAIL_FROM", "MedFlow <onboarding@resend.dev>"), "to": [to], "subject": subject, "text": body})
+            if r.status_code >= 400: raise RuntimeError(f"resend {r.status_code} {r.text[:120]}")
+            return
+        except Exception as e: errs.append(str(e)[:160])
+    if os.getenv("GMAIL_USER") and os.getenv("GMAIL_APP_PASSWORD"):   # Gmail SMTP with an app password: can email anyone
+        try:
+            m = EmailMessage(); m["From"], m["To"], m["Subject"] = os.environ["GMAIL_USER"], to, subject; m.set_content(body)
+            with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as sm: sm.starttls(); sm.login(os.environ["GMAIL_USER"], os.environ["GMAIL_APP_PASSWORD"]); sm.send_message(m)
+            return
+        except Exception as e: errs.append("gmail " + str(e)[:120])
+    if DEV: print(f"[DEV] sign-in code for {to}: {code}"); return
+    raise RuntimeError("; ".join(errs) or "no mail provider configured")
 
 class CodeReq(BaseModel):
     email: str
@@ -214,7 +222,7 @@ def request_code(req: CodeReq, request: Request):
     c.commit(); c.close()
     try: send_code(email, code)
     except Exception as e:
-        print("mail failed:", type(e).__name__); raise HTTPException(503, "We could not email the code. If you are new, an administrator can approve you and give you a code.")
+        print("mail failed:", str(e)[:250]); raise HTTPException(503, "We could not email the code. If you are new, an administrator can approve you and give you a code.")
     return {"ok": True}
 
 class Verify(BaseModel):
@@ -224,11 +232,18 @@ class Verify(BaseModel):
 @app.post("/auth/verify")
 def verify(req: Verify, response: Response):
     email, c = req.email.strip().lower(), db()
-    o, bad = c.execute("SELECT * FROM otp WHERE email=?", (email,)).fetchone(), HTTPException(401, "Invalid or expired code.")
-    if not o or o["expires"] < now().isoformat() or o["attempts"] >= 5: c.close(); raise bad
-    c.execute("UPDATE otp SET attempts=attempts+1 WHERE email=?", (email,))
-    if not hmac.compare_digest(o["code_hash"], sha(email + req.code.strip())): c.commit(); c.close(); raise bad
-    c.execute("DELETE FROM otp WHERE email=?", (email,))
+    rk, rec, given = os.getenv("RECOVERY_KEY", ""), False, req.code.strip()
+    if len(rk) >= 16 and email in ADMINS and given and not given.isdigit():   # owner's way in when email delivery fails
+        if limited("rec" + email, 5, 900): c.close(); raise HTTPException(429, "Too many attempts. Try again later.")
+        rec = hmac.compare_digest(given.encode(), rk.encode())
+    if rec:
+        c.execute("INSERT INTO users(email,name,licence,role,status,created) VALUES(?,?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET status='approved', role='admin'", (email, "Admin", "n/a", "admin", "approved", now().isoformat()))
+    else:
+        o, bad = c.execute("SELECT * FROM otp WHERE email=?", (email,)).fetchone(), HTTPException(401, "Invalid or expired code.")
+        if not o or o["expires"] < now().isoformat() or o["attempts"] >= 5: c.close(); raise bad
+        c.execute("UPDATE otp SET attempts=attempts+1 WHERE email=?", (email,))
+        if not hmac.compare_digest(o["code_hash"], sha(email + given)): c.commit(); c.close(); raise bad
+        c.execute("DELETE FROM otp WHERE email=?", (email,))
     tok = secrets.token_urlsafe(32)
     c.execute("INSERT INTO sessions(token_hash,email,expires) VALUES(?,?,?)", (sha(tok), email, (now() + dt.timedelta(hours=12)).isoformat()))
     u = dict(c.execute("SELECT email,name,role,status FROM users WHERE email=?", (email,)).fetchone()); c.commit(); c.close()
@@ -471,8 +486,11 @@ def _scan(req: Scan, actor, store):
 
 # ---------------------------------------------------------------- Module 3: surveillance
 @app.get("/surveillance-stats")
-def surveillance_stats(u=Depends(user)):
+def surveillance_stats(u=Depends(user)): return _stats()
+
+def _stats(real_only=False):
     c = db(); rows = c.execute("SELECT * FROM surv").fetchall(); c.close()
+    if real_only: rows = [r for r in rows if not r["demo"]]   # scheduled scans and notifications use real data only
     today, days = now(), [(now() - dt.timedelta(days=i)).date() for i in range(13, -1, -1)]
     age = lambda r: (today - dt.datetime.fromisoformat(r["ts"])).days
     trend, alerts, cl = {}, [], {r["cluster"] for r in rows if r["cluster"] != "Rx only"}
@@ -485,7 +503,7 @@ def surveillance_stats(u=Depends(user)):
             alerts.append({"cluster": name, "recent_7d": rec, "baseline_7d": round(base, 1), "ratio": round(rec / max(base, .5), 1), "hotspot_ward": ward,
                            "severity": "Critical" if "VHF" in name or "cholera" in name else "Elevated"})
     drugs = Counter(x for r in rows if r["drugs"] for x in r["drugs"].split(","))
-    return {"demo_rows": sum(1 for r in rows if r["demo"]), "total_encounters": len(rows), "alerts": sorted(alerts, key=lambda a: -a["ratio"]), "days": [d.strftime("%d %b") for d in days], "trend": trend,
+    return {"last_scan": last_scan(), "demo_rows": sum(1 for r in rows if r["demo"]), "total_encounters": len(rows), "alerts": sorted(alerts, key=lambda a: -a["ratio"]), "days": [d.strftime("%d %b") for d in days], "trend": trend,
             "icd_top": Counter(r["icd"] for r in rows if r["icd"]).most_common(6), "wards": Counter(r["ward"] for r in rows if age(r) < 7).most_common(5), "drug_classes": drugs.most_common(6)}
 
 # ---------------------------------------------------------------- audit log + sign-off
@@ -662,6 +680,8 @@ def drug(q: str, weight: float | None = None, u=Depends(user)):
 @app.get("/overview")
 def overview(u=Depends(user)):
     """Today-at-a-glance numbers for the Home tab (last 24 h)."""
+    ls = last_scan()
+    if not ls or ls < (now() - dt.timedelta(minutes=10)).isoformat(): check_alerts()
     c = db(); rows = [dict(r) for r in c.execute("SELECT id,kind,rules FROM audit WHERE ts>? ORDER BY id", ((now() - dt.timedelta(hours=24)).isoformat(),))]
     signed = {r["ref"] for r in c.execute("SELECT ref FROM audit WHERE kind='sign-off' AND ref IS NOT NULL")}; c.close()
     tri, rx, pend = Counter(), Counter(), 0
@@ -704,6 +724,9 @@ def diagnostics(a=Depends(admin)):
     add("Login required", AUTH_ON, "on" if AUTH_ON else "AUTH_DISABLED=1: turn this off in production")
     add("Secure cookies", os.getenv("COOKIE_SECURE") == "1" or SAMESITE == "none", "on" if os.getenv("COOKIE_SECURE") == "1" else "set COOKIE_SECURE=1 on https hosts")
     add("Outbreak alert webhook", os.getenv("ALERT_WEBHOOK_URL") or os.getenv("ALERT_EMAILS"), "configured" if (os.getenv("ALERT_WEBHOOK_URL") or os.getenv("ALERT_EMAILS")) else "optional: not set")
+    add("Recovery key", len(os.getenv("RECOVERY_KEY", "")) >= 16, "set" if len(os.getenv("RECOVERY_KEY", "")) >= 16 else "optional: set RECOVERY_KEY (16+ letters and numbers) so the owner can always sign in")
+    ls = last_scan(); age = (now() - dt.datetime.fromisoformat(ls)).total_seconds() / 60 if ls else None
+    add("Scheduled outbreak scan", os.getenv("CRON_KEY") and age is not None and age < 90, (f"last scan {age:.0f} min ago" if age is not None else "never scanned") + ("" if os.getenv("CRON_KEY") else "; set CRON_KEY and add a free pinger"))
     return out
 
 @app.post("/admin/purge-demo")
@@ -720,18 +743,38 @@ def audit_csv(a=Depends(admin)):
     for r in rows: w.writerow([r[k] for k in ("id", "ts", "kind", "actor", "status", "ref", "prev", "hash")])
     return Response(buf.getvalue(), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=medflow-audit.csv"})
 
+def last_scan():
+    try: c = db(); r = c.execute("SELECT ts FROM alerted WHERE cluster='__lastscan__'").fetchone(); c.close(); return r["ts"] if r else None
+    except Exception: return None
+
+def mark_scan():
+    c = db(); c.execute("INSERT INTO alerted(cluster,ts) VALUES('__lastscan__',?) ON CONFLICT(cluster) DO UPDATE SET ts=excluded.ts", (now().isoformat(),)); c.commit(); c.close()
+
+@app.api_route("/cron/scan", methods=["GET", "HEAD"])
+def cron_scan(request: Request, key: str = ""):
+    """Called on a schedule by a free pinger (cron-job.org / UptimeRobot): scans for outbreaks and sends alerts. Needs CRON_KEY."""
+    ck, hdr = os.getenv("CRON_KEY", ""), request.headers.get("authorization", "").removeprefix("Bearer ").strip()
+    if not ck or not (hmac.compare_digest(key.encode(), ck.encode()) or hmac.compare_digest(hdr.encode(), ck.encode())): raise HTTPException(403, "Forbidden")
+    return {"ok": True, "new_alerts": len(check_alerts()), "scanned": now().isoformat()}
+
+@app.post("/admin/scan-now")
+def scan_now(a=Depends(admin)):
+    sent = check_alerts(); return {"new_alerts": len(sent), "alerts": sent, "scanned": now().isoformat()}
+
 def check_alerts():
     """When a cluster newly crosses the outbreak threshold, log it and notify (webhook for n8n/Make/Slack/WhatsApp bridges, and/or email). One alert per cluster per 24 h."""
     try:
-        for a in surveillance_stats(None)["alerts"]:
+        mark_scan(); sent = []
+        for a in _stats(True)["alerts"]:
             c = db(); r = c.execute("SELECT ts FROM alerted WHERE cluster=?", (a["cluster"],)).fetchone()
             if r and r["ts"] > (now() - dt.timedelta(hours=24)).isoformat(): c.close(); continue
             c.execute("INSERT INTO alerted(cluster,ts) VALUES(?,?) ON CONFLICT(cluster) DO UPDATE SET ts=excluded.ts", (a["cluster"], now().isoformat())); c.commit(); c.close()
             text = f"MedFlow outbreak alert ({a['severity']}): {a['cluster']}. {a['recent_7d']} cases in 7 days vs {a['baseline_7d']} baseline ({a['ratio']}x). Hotspot ward: {a['hotspot_ward']}. Notify the district surveillance officer."
-            log("alert", text, {}, a, "Sent", None, actor="system")
+            log("alert", text, {}, a, "Sent", None, actor="system"); sent.append(text)
             if os.getenv("ALERT_WEBHOOK_URL"): requests.post(os.environ["ALERT_WEBHOOK_URL"], json={"text": text, "alert": a}, timeout=10)
             for to in filter(None, (x.strip() for x in os.getenv("ALERT_EMAILS", "").split(","))): send_code(to, "", "MedFlow outbreak alert", text)
-    except Exception as e: print("alert check failed:", type(e).__name__)
+    except Exception as e: print("alert check failed:", type(e).__name__); return []
+    return sent
 
 @app.api_route("/ping", methods=["GET", "HEAD"])
 def ping(): return {"ok": True}   # no database call: use this for keep-alive monitors
