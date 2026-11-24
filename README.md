@@ -90,3 +90,19 @@ Set CRON_KEY in the environment, then point a free scheduler (cron-job.org or Up
 
 ## If sign-in codes do not arrive
 1. Resend free test mode only delivers to the Resend account owner's address. 2. Set GMAIL_USER + GMAIL_APP_PASSWORD (Google 2-Step Verification > App passwords): MedFlow tries Resend first, then Gmail, and Gmail can email anyone. 3. Set RECOVERY_KEY (16+ letters/numbers); admins can enter it on the sign-in screen (I already have a code) instead of the emailed code.
+
+## Admin settings
+Team tab > Settings: clinic name, alert sensitivity (minimum cases and times-the-usual level), alert webhook and alert emails. Saved in the database; blank values fall back to the environment variables. Webhooks must be public https addresses.
+
+## Roles
+- nurse: run triage and prescription checks, view queue/radar/audit. Cannot sign off.
+- pharmacist: prescription checks and scans; signs off prescriptions. Cannot run triage.
+- doctor (and legacy 'clinician'): triage, prescription checks; signs off triage.
+- admin: everything, plus Team, settings, exports.
+New users pick a role when signing up; the admin confirms or changes it in Team > Role before approving. The server enforces roles; the app also hides buttons a role cannot use.
+
+## Two-person sign-off
+A Red prescription is only final after two different pharmacists/admins approve it, and the person who ran the check cannot approve it. One rejection finalises it as rejected. Status shows 'Awaiting 2nd approval (name signed)'. Switch off in Team > Settings for one-pharmacist clinics. PDFs list every sign-off.
+
+## Stock and expiry
+Pharmacy tab > Stock & expiry (also a Home tile for pharmacists/admins). Pharmacists and admins add batches, dispense and adjust; everyone can view. Status: OK, Low stock (at or below reorder level), Expiring soon (within 90 days), EXPIRED. Scheduled scans notify (webhook/email) once a week per batch. Prescription checks show an Info note when a tracked drug has no unexpired stock. All changes are in the audit log.

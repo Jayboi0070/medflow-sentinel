@@ -90,11 +90,13 @@ PG_DDL = ["CREATE TABLE IF NOT EXISTS audit(id BIGSERIAL PRIMARY KEY, ts TEXT, k
           "CREATE TABLE IF NOT EXISTS surv(id BIGSERIAL PRIMARY KEY, ts TEXT, ward TEXT, cluster TEXT, icd TEXT, symptoms TEXT, drugs TEXT)",
           "CREATE OR REPLACE FUNCTION audit_immutable() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'audit log is immutable'; END; $$ LANGUAGE plpgsql",
           "DROP TRIGGER IF EXISTS audit_no_change ON audit",
-          "CREATE TRIGGER audit_no_change BEFORE UPDATE OR DELETE ON audit FOR EACH ROW EXECUTE FUNCTION audit_immutable()"]
+          "CREATE TRIGGER audit_no_change BEFORE UPDATE OR DELETE ON audit FOR EACH ROW EXECUTE FUNCTION audit_immutable()",
+          "CREATE TABLE IF NOT EXISTS stock(id BIGSERIAL PRIMARY KEY, drug TEXT, batch TEXT, qty INTEGER, unit TEXT, expiry TEXT, reorder INTEGER, removed INTEGER DEFAULT 0, added_by TEXT, ts TEXT)"]
 SQLITE_DDL = """CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts TEXT, kind TEXT, input TEXT, ai TEXT, rules TEXT, status TEXT, ref INTEGER, prev TEXT, hash TEXT);
     CREATE TABLE IF NOT EXISTS surv(id INTEGER PRIMARY KEY, ts TEXT, ward TEXT, cluster TEXT, icd TEXT, symptoms TEXT, drugs TEXT);
     CREATE TRIGGER IF NOT EXISTS no_upd BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'audit log is immutable'); END;
-    CREATE TRIGGER IF NOT EXISTS no_del BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'audit log is immutable'); END;"""
+    CREATE TRIGGER IF NOT EXISTS no_del BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'audit log is immutable'); END;
+    CREATE TABLE IF NOT EXISTS stock(id INTEGER PRIMARY KEY, drug TEXT, batch TEXT, qty INTEGER, unit TEXT, expiry TEXT, reorder INTEGER, removed INTEGER DEFAULT 0, added_by TEXT, ts TEXT);"""
 
 def init():
     c = db()
@@ -105,7 +107,8 @@ def init():
                  "CREATE TABLE IF NOT EXISTS otp(email TEXT PRIMARY KEY, code_hash TEXT, expires TEXT, attempts INTEGER)",
                  "CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, email TEXT, expires TEXT)",
                  "CREATE TABLE IF NOT EXISTS alerted(cluster TEXT PRIMARY KEY, ts TEXT)",
-                 "CREATE TABLE IF NOT EXISTS hits(k TEXT, ts TEXT)"]: c.execute(stmt)
+                 "CREATE TABLE IF NOT EXISTS hits(k TEXT, ts TEXT)",
+                 "CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)"]: c.execute(stmt)
     for stmt in ["ALTER TABLE audit ADD COLUMN " + ("IF NOT EXISTS " if PG else "") + "actor TEXT", "ALTER TABLE surv ADD COLUMN " + ("IF NOT EXISTS " if PG else "") + "demo INTEGER DEFAULT 0"]:
         try: c.execute(stmt)
         except Exception: pass   # SQLite: column already exists
@@ -179,6 +182,25 @@ def admin(u=Depends(user)):
     if u["role"] != "admin": raise HTTPException(403, "Admins only")
     return u
 
+# Role permissions. "clinician" is the legacy all-round clinical role from earlier versions.
+ROLES = {"admin", "doctor", "nurse", "pharmacist", "clinician"}
+CAN = {"triage": {"admin", "doctor", "clinician", "nurse"}, "sign_triage": {"admin", "doctor", "clinician"}, "sign_rx": {"admin", "pharmacist"}, "stock": {"admin", "pharmacist"}}
+def need(u, action):
+    if u["role"] not in CAN[action]: raise HTTPException(403, f"Your role ({u['role']}) is not allowed to do this.")
+
+class RoleIn(BaseModel):
+    role: str
+
+@app.post("/admin/set-role/{email}")
+def set_role(email: str, b: RoleIn, a=Depends(admin)):
+    email = email.lower()
+    if b.role not in ROLES: raise HTTPException(422, "Unknown role.")
+    if email == a["email"] and b.role != "admin": raise HTTPException(422, "You cannot remove your own admin role.")
+    c = db()
+    if not c.execute("SELECT 1 FROM users WHERE email=?", (email,)).fetchone(): c.close(); raise HTTPException(404, "User not found")
+    c.execute("UPDATE users SET role=? WHERE email=?", (b.role, email)); c.commit(); c.close()
+    log("admin", f"role of {email} set to {b.role}", {}, {}, "Done", None, actor=a["email"]); return {"ok": True}
+
 def send_code(to, code, subject="Your MedFlow sign-in code", body=None):
     body = body or f"Your MedFlow Sentinel sign-in code is {code}. It expires in 10 minutes. If you did not request it, ignore this email."
     errs = []
@@ -203,6 +225,7 @@ class CodeReq(BaseModel):
     name: str = ""
     licence: str = ""
     attest: bool = False   # "I am 18+ and an authorised healthcare professional"
+    role: str = ""         # requested role; the admin confirms it when approving
 
 @app.post("/auth/request-code")
 def request_code(req: CodeReq, request: Request):
@@ -214,7 +237,7 @@ def request_code(req: CodeReq, request: Request):
         if not (req.attest and len(req.name.strip()) >= 3 and len(req.licence.strip()) >= 3):
             c.close(); raise HTTPException(422, f"First time? Enter your name and licence number, and confirm you are {MIN_AGE}+ and an authorised healthcare professional.")
         adm = email in ADMINS
-        c.execute("INSERT INTO users(email,name,licence,role,status,created) VALUES(?,?,?,?,?,?)", (email, req.name.strip()[:80], req.licence.strip()[:40], "admin" if adm else "clinician", "approved" if adm else "pending", now().isoformat()))
+        c.execute("INSERT INTO users(email,name,licence,role,status,created) VALUES(?,?,?,?,?,?)", (email, req.name.strip()[:80], req.licence.strip()[:40], "admin" if adm else (req.role if req.role in ("doctor", "nurse", "pharmacist") else "nurse"), "approved" if adm else "pending", now().isoformat()))
     elif u["status"] == "blocked": c.close(); return {"ok": True}   # same reply, no code sent
     code = f"{secrets.randbelow(10 ** 6):06d}"
     c.execute("INSERT INTO otp(email,code_hash,expires,attempts) VALUES(?,?,?,0) ON CONFLICT(email) DO UPDATE SET code_hash=excluded.code_hash, expires=excluded.expires, attempts=0",
@@ -252,10 +275,10 @@ def verify(req: Verify, response: Response):
 
 @app.get("/auth/me")
 def me(request: Request):
-    if not AUTH_ON: return {"email": "local@dev", "name": "Local dev", "role": "admin", "status": "approved", "clinic": os.getenv("CLINIC_NAME", "")}
+    if not AUTH_ON: return {"email": "local@dev", "name": "Local dev", "role": "admin", "status": "approved", "clinic": setting("clinic_name")}
     row = session_row(request)
     if not row: raise HTTPException(401, "Please sign in")
-    return {**{k: row[k] for k in ("email", "name", "role", "status")}, "clinic": os.getenv("CLINIC_NAME", "")}
+    return {**{k: row[k] for k in ("email", "name", "role", "status")}, "clinic": setting("clinic_name")}
 
 @app.post("/auth/logout")
 def logout(request: Request, response: Response):
@@ -290,6 +313,7 @@ def vitals_of(t):
 
 @app.post("/analyze-intake")
 def analyze_intake(req: Intake, bg: BackgroundTasks, u=Depends(user)):
+    need(u, "triage")
     t = redact(req.text.strip()); low = t.lower()
     if len(t) < 10: raise HTTPException(422, "Enter at least a short symptom description.")
     v = vitals_of(t)
@@ -446,6 +470,14 @@ def _audit(req: Rx, actor, store, use_llm=True):
             for a, b, sev, msg in INTER:
                 if (a in kd and b in ke) or (b in kd and a in ke):
                     add(sev, "Interaction", f"{d['name'].title()} + {e['name'].title()}: {msg}.")
+    if store:   # tell the pharmacist when a tracked drug has no usable stock
+        try:
+            c = db(); td = now().date().isoformat()
+            for d in rx:
+                rows = c.execute("SELECT qty,expiry FROM stock WHERE drug=? AND removed=0", (d["name"],)).fetchall()
+                if rows and not any(r["qty"] > 0 and r["expiry"] >= td for r in rows): add("Info", "Stock", f"{d['name'].title()}: no unexpired stock on hand.")
+            c.close()
+        except Exception: pass
     reds, ambers = sum(f["severity"] == "Red" for f in F), sum(f["severity"] == "Amber" for f in F)
     risk = "Red" if reds else "Amber" if ambers else "Green"
     score = min(100, reds * 40 + ambers * 12)
@@ -498,7 +530,7 @@ def _stats(real_only=False):
         mine = [r for r in rows if r["cluster"] == name]
         trend[name] = [sum(dt.datetime.fromisoformat(r["ts"]).date() == d for r in mine) for d in days]
         rec, base = sum(age(r) < 7 for r in mine), sum(7 <= age(r) < 28 for r in mine) / 3
-        if rec >= max(5, 2 * base + 1):
+        if rec >= max(float(setting("alert_min_cases") or 5), float(setting("alert_ratio") or 2) * base + 1):
             ward = Counter(r["ward"] for r in mine if age(r) < 7).most_common(1)[0][0]
             alerts.append({"cluster": name, "recent_7d": rec, "baseline_7d": round(base, 1), "ratio": round(rec / max(base, .5), 1), "hotspot_ward": ward,
                            "severity": "Critical" if "VHF" in name or "cholera" in name else "Elevated"})
@@ -513,20 +545,28 @@ class Sign(BaseModel):
 @app.post("/audit-log/{rid}/sign")
 def sign(rid: int, s: Sign, u=Depends(user)):
     c = db(); r = c.execute("SELECT kind FROM audit WHERE id=?", (rid,)).fetchone(); c.close()
-    if not r or r["kind"] in ("sign-off", "admin", "alert"): raise HTTPException(404, "Record not found")
+    if not r or r["kind"] not in ("triage", "prescription"): raise HTTPException(404, "Record not found")
+    need(u, "sign_triage" if r["kind"] == "triage" else "sign_rx")
     if s.decision not in ("Approved", "Rejected"): raise HTTPException(422, "Decision must be Approved or Rejected")
+    c = db(); rec = c.execute("SELECT actor,rules FROM audit WHERE id=?", (rid,)).fetchone(); v = sign_state(c).get(rid); prior = [x["actor"] for x in c.execute("SELECT actor FROM audit WHERE kind='sign-off' AND ref=?", (rid,))]; c.close()
+    if u["email"] in prior: raise HTTPException(422, "You already signed this record.")
+    if v and v["state"] in ("done", "rejected"): raise HTTPException(422, "This record is already finalised.")
+    red = r["kind"] == "prescription" and json.loads(rec["rules"] or "{}").get("risk") == "Red" and setting("two_person") != "0"
+    if red and s.decision == "Approved" and rec["actor"] == u["email"]: raise HTTPException(403, "Two-person rule: the person who ran this check cannot approve it.")
     return {"id": log("sign-off", f"Clinician: {u['name']} (licence {u.get('licence', 'n/a')})", {}, {}, s.decision, rid, actor=u["email"])}
 
 @app.get("/audit-log")
 def audit_log(u=Depends(user)):
-    c = db(); rows = [dict(r) for r in c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 100")]; c.close()
+    c = db(); rows = [dict(r) for r in c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 100")]; st = sign_state(c); c.close()
     signed = {r["ref"]: r for r in rows if r["kind"] == "sign-off"}
     prev, ok = None, True
     for r in reversed(rows):
         if prev and r["prev"] != prev: ok = False
         prev = r["hash"]
     for r in rows:
-        if r["kind"] != "sign-off": r["status"] = f"{signed[r['id']]['status']} ({signed[r['id']]['input'].replace('Clinician: ', '')})" if r["id"] in signed else r["status"]
+        v = st.get(r["id"])
+        if r["kind"] in ("triage", "prescription") and v:
+            r["status"] = f"Rejected ({v['rejecter']})" if v["state"] == "rejected" else f"Approved ({', '.join(v['approvers'])})" if v["state"] == "done" else f"Awaiting 2nd approval ({', '.join(v['approvers'])} signed)"
     return {"chain_intact": ok, "rows": rows}
 
 # ---------------------------------------------------------------- Family & Classroom mode (no login, nothing stored, no dose advice)
@@ -631,14 +671,14 @@ def report_pdf(rid: int, u=Depends(user)):
     from xml.sax.saxutils import escape
     import io
     c = db(); r = c.execute("SELECT * FROM audit WHERE id=? AND kind IN ('triage','prescription')", (rid,)).fetchone()
-    sg = c.execute("SELECT ts,input,status FROM audit WHERE kind='sign-off' AND ref=? ORDER BY id DESC LIMIT 1", (rid,)).fetchone(); c.close()
+    sgs = [dict(x) for x in c.execute("SELECT ts,input,status FROM audit WHERE kind='sign-off' AND ref=? ORDER BY id", (rid,))]; c.close()
     res = json.loads(r["ai"] or "{}").get("result") if r else None
     if not res: raise HTTPException(404, "No printable result for this record (older records have none).")
     st = getSampleStyleSheet(); P = lambda t, s="BodyText": Paragraph(escape(str(t)), st[s]); B = lambda t: Paragraph("<b>%s</b>" % escape(str(t)), st["BodyText"])
     lvl = res.get("triage") or res.get("risk"); hx = {"Emergency": "#C62828", "Red": "#C62828", "Urgent": "#B7791F", "Amber": "#B7791F"}.get(lvl, "#2F855A")
     meta = [["Record", f"#{rid} ({r['kind']})"], ["Created (UTC)", r["ts"]], ["Prepared by", r["actor"] or "-"],
-            ["Sign-off", f"{sg['status']}: {sg['input'].replace('Clinician: ', '')} at {sg['ts']}" if sg else "Pending clinician sign-off"]]
-    story = [P(os.getenv("CLINIC_NAME") or "MedFlow Sentinel", "Title"), P("Clinical decision support. Requires licensed clinician sign-off.", "Italic"), Spacer(1, 8),
+            ["Sign-off", "; ".join(f"{x['status']}: {x['input'].replace('Clinician: ', '')} at {x['ts']}" for x in sgs) or "Pending clinician sign-off"]]
+    story = [P(setting("clinic_name") or "MedFlow Sentinel", "Title"), P("Clinical decision support. Requires licensed clinician sign-off.", "Italic"), Spacer(1, 8),
              Table([[B(a), P(b)] for a, b in meta], colWidths=[90, 400], style=[("GRID", (0, 0), (-1, -1), .25, HexColor("#b8c9c6")), ("VALIGN", (0, 0), (-1, -1), "TOP")]), Spacer(1, 10)]
     if r["kind"] == "triage":
         story += [Paragraph(f'<font color="{hx}"><b>Triage: {escape(str(lvl))}</b></font>', st["Heading2"]), P("Red flags: " + ("; ".join(res.get("red_flags") or []) or "none")), Paragraph("SOAP note", st["Heading3"])]
@@ -659,7 +699,7 @@ def app_css(): return FileResponse(BASE / "app.css", media_type="text/css", head
 def queue(u=Depends(user)):
     """Today's triage list: unsigned first, most urgent first."""
     c = db(); rows = [dict(r) for r in c.execute("SELECT id,ts,ai FROM audit WHERE kind='triage' AND ts>? ORDER BY id DESC", ((now() - dt.timedelta(hours=24)).isoformat(),))]
-    signed = {r["ref"] for r in c.execute("SELECT ref FROM audit WHERE kind='sign-off' AND ref IS NOT NULL")}; c.close()
+    st = sign_state(c); signed = {k for k, v in st.items() if v["state"] in ("done", "rejected")}; c.close()
     rank, out = {"Emergency": 0, "Urgent": 1, "Routine": 2}, []
     for r in rows:
         res = json.loads(r["ai"] or "{}").get("result") or {}
@@ -683,7 +723,7 @@ def overview(u=Depends(user)):
     ls = last_scan()
     if not ls or ls < (now() - dt.timedelta(minutes=10)).isoformat(): check_alerts()
     c = db(); rows = [dict(r) for r in c.execute("SELECT id,kind,rules FROM audit WHERE ts>? ORDER BY id", ((now() - dt.timedelta(hours=24)).isoformat(),))]
-    signed = {r["ref"] for r in c.execute("SELECT ref FROM audit WHERE kind='sign-off' AND ref IS NOT NULL")}; c.close()
+    st = sign_state(c); signed = {k for k, v in st.items() if v["state"] in ("done", "rejected")}; c.close()
     tri, rx, pend = Counter(), Counter(), 0
     for r in rows:
         ru = json.loads(r["rules"] or "{}")
@@ -693,7 +733,7 @@ def overview(u=Depends(user)):
     pu = 0
     if u["role"] == "admin":
         c = db(); pu = c.execute("SELECT COUNT(*) AS n FROM users WHERE status='pending'").fetchone()["n"]; c.close()
-    return {"triage": dict(tri), "rx": dict(rx), "pending": pend, "pending_users": pu, "alerts": len(surveillance_stats(u)["alerts"])}
+    return {"triage": dict(tri), "rx": dict(rx), "pending": pend, "pending_users": pu, "stock_alerts": len([i for i in stock_issues() if i["status"] != "empty"]), "alerts": len(surveillance_stats(u)["alerts"])}
 
 @app.get("/family")
 def family_page(): return FileResponse(BASE / "family.html")
@@ -723,7 +763,7 @@ def diagnostics(a=Depends(admin)):
     add("Admin emails", ADMINS, f"{len(ADMINS)} admin email(s)" if ADMINS else "ADMIN_EMAILS is empty")
     add("Login required", AUTH_ON, "on" if AUTH_ON else "AUTH_DISABLED=1: turn this off in production")
     add("Secure cookies", os.getenv("COOKIE_SECURE") == "1" or SAMESITE == "none", "on" if os.getenv("COOKIE_SECURE") == "1" else "set COOKIE_SECURE=1 on https hosts")
-    add("Outbreak alert webhook", os.getenv("ALERT_WEBHOOK_URL") or os.getenv("ALERT_EMAILS"), "configured" if (os.getenv("ALERT_WEBHOOK_URL") or os.getenv("ALERT_EMAILS")) else "optional: not set")
+    add("Outbreak alert webhook", setting("alert_webhook_url") or setting("alert_emails"), "configured" if (setting("alert_webhook_url") or setting("alert_emails")) else "optional: not set")
     add("Recovery key", len(os.getenv("RECOVERY_KEY", "")) >= 16, "set" if len(os.getenv("RECOVERY_KEY", "")) >= 16 else "optional: set RECOVERY_KEY (16+ letters and numbers) so the owner can always sign in")
     ls = last_scan(); age = (now() - dt.datetime.fromisoformat(ls)).total_seconds() / 60 if ls else None
     add("Scheduled outbreak scan", os.getenv("CRON_KEY") and age is not None and age < 90, (f"last scan {age:.0f} min ago" if age is not None else "never scanned") + ("" if os.getenv("CRON_KEY") else "; set CRON_KEY and add a free pinger"))
@@ -742,6 +782,126 @@ def audit_csv(a=Depends(admin)):
     buf = io.StringIO(); w = csv.writer(buf); w.writerow(["id", "ts", "kind", "actor", "status", "ref", "prev_hash", "hash"])
     for r in rows: w.writerow([r[k] for k in ("id", "ts", "kind", "actor", "status", "ref", "prev", "hash")])
     return Response(buf.getvalue(), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=medflow-audit.csv"})
+
+# ---------------------------------------------------------------- admin settings (stored in the database, fall back to environment variables)
+DEFAULTS = {"clinic_name": "", "alert_min_cases": "5", "alert_ratio": "2", "alert_webhook_url": "", "alert_emails": "", "two_person": "1"}
+ENVMAP = {"clinic_name": "CLINIC_NAME", "alert_webhook_url": "ALERT_WEBHOOK_URL", "alert_emails": "ALERT_EMAILS"}
+
+def setting(k):
+    try:
+        c = db(); r = c.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone(); c.close()
+        if r and r["v"] != "": return r["v"]
+    except Exception: pass
+    return os.getenv(ENVMAP.get(k, "_"), "") or DEFAULTS.get(k, "")
+
+class SettingsIn(BaseModel):
+    clinic_name: str = Field("", max_length=80)
+    alert_min_cases: int = Field(5, ge=2, le=100)
+    alert_ratio: float = Field(2, ge=1.2, le=10)
+    alert_webhook_url: str = Field("", max_length=300)
+    alert_emails: str = Field("", max_length=300)
+    two_person: bool = True
+
+@app.get("/admin/settings")
+def get_settings(a=Depends(admin)): return {k: setting(k) for k in DEFAULTS}
+
+@app.post("/admin/settings")
+def save_settings(s: SettingsIn, a=Depends(admin)):
+    import ipaddress
+    from urllib.parse import urlparse
+    url = s.alert_webhook_url.strip()
+    if url:
+        host = urlparse(url).hostname or ""
+        try: bad = ipaddress.ip_address(host).is_private or ipaddress.ip_address(host).is_loopback or ipaddress.ip_address(host).is_link_local
+        except ValueError: bad = host in ("localhost", "") or host.endswith(".local") or host.endswith(".internal")
+        if not url.startswith("https://") or bad: raise HTTPException(422, "The webhook must be a public https:// address.")
+    emails = [e.strip() for e in s.alert_emails.split(",") if e.strip()]
+    if any(not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", e) for e in emails): raise HTTPException(422, "Check the alert email addresses.")
+    vals = {"clinic_name": s.clinic_name.strip(), "alert_min_cases": str(s.alert_min_cases), "alert_ratio": str(s.alert_ratio), "alert_webhook_url": url, "alert_emails": ",".join(emails), "two_person": "1" if s.two_person else "0"}
+    c = db(); changed = [k for k, v in vals.items() if (c.execute("SELECT v FROM settings WHERE k=?", (k,)).fetchone() or {"v": None})["v"] != v]
+    for k, v in vals.items(): c.execute("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
+    c.commit(); c.close(); log("admin", "updated settings", {}, {"changed": changed}, "Done", None, actor=a["email"]); return {"ok": True}
+
+def sign_state(c):
+    """record id -> {'state': 'half'|'done'|'rejected', 'approvers': [...], 'rejecter': name}. Red prescriptions need two different approvers unless the rule is switched off."""
+    tp, reds, sigs, out = setting("two_person") != "0", set(), {}, {}
+    for r in c.execute("SELECT id,rules FROM audit WHERE kind='prescription'"):
+        try:
+            if json.loads(r["rules"] or "{}").get("risk") == "Red": reds.add(r["id"])
+        except Exception: pass
+    for r in c.execute("SELECT ref,status,input,actor FROM audit WHERE kind='sign-off' AND ref IS NOT NULL ORDER BY id"): sigs.setdefault(r["ref"], []).append(dict(r))
+    for rid, lst in sigs.items():
+        ap = [x["input"].replace("Clinician: ", "") for x in lst if x["status"] == "Approved"]; rej = next((x["input"].replace("Clinician: ", "") for x in lst if x["status"] == "Rejected"), None)
+        out[rid] = {"state": "rejected" if rej else ("done" if len({x["actor"] for x in lst if x["status"] == "Approved"}) >= 2 else "half") if (rid in reds and tp) else "done", "approvers": ap, "rejecter": rej}
+    return out
+
+# ---------------------------------------------------------------- stock and expiry (pharmacists and admins manage; everyone can view)
+SOON_DAYS = 90
+def stock_status(r, today):
+    if r["qty"] <= 0: return "empty"
+    exp = dt.date.fromisoformat(r["expiry"])
+    return "expired" if exp < today else "expiring" if (exp - today).days <= SOON_DAYS else "low" if r["qty"] <= r["reorder"] else "ok"
+
+def stock_issues():
+    try: c = db(); rows = [dict(r) for r in c.execute("SELECT * FROM stock WHERE removed=0")]; c.close()
+    except Exception: return []
+    out, today = [], now().date()
+    for r in rows:
+        r["status"] = stock_status(r, today)
+        if r["status"] != "ok": out.append(r)
+    return out
+
+class StockIn(BaseModel):
+    drug: str = Field(max_length=80)
+    batch: str = Field("", max_length=40)
+    qty: int = Field(ge=0, le=1000000)
+    unit: str = Field("tablets", max_length=20)
+    expiry: str = Field(max_length=10)       # YYYY-MM-DD
+    reorder: int = Field(20, ge=0, le=1000000)
+
+class AdjustIn(BaseModel):
+    delta: int = Field(ge=-1000000, le=1000000)
+    reason: str = Field("correction", max_length=40)
+
+@app.get("/stock")
+def stock_list(u=Depends(user)):
+    c = db(); rows = [dict(r) for r in c.execute("SELECT * FROM stock WHERE removed=0 ORDER BY expiry")]; c.close(); today = now().date()
+    for r in rows: r["status"] = stock_status(r, today)
+    return rows
+
+@app.post("/stock")
+def stock_add(b: StockIn, u=Depends(user)):
+    need(u, "stock")
+    try: dt.date.fromisoformat(b.expiry)
+    except ValueError: raise HTTPException(422, "Enter the expiry date as a real date.")
+    d = find_drug(b.drug.lower()); name = d["name"] if d else b.drug.strip().lower()
+    if len(name) < 2: raise HTTPException(422, "Enter the drug name.")
+    c = db(); c.execute("INSERT INTO stock(drug,batch,qty,unit,expiry,reorder,removed,added_by,ts) VALUES(?,?,?,?,?,?,0,?,?)", (name, b.batch.strip(), b.qty, b.unit.strip() or "units", b.expiry, b.reorder, u["email"], now().isoformat()))
+    c.commit(); c.close(); log("stock", f"added {b.qty} {b.unit} {name} batch {b.batch} exp {b.expiry}", {}, {}, "Done", None, actor=u["email"]); return {"ok": True}
+
+@app.post("/stock/{sid}/adjust")
+def stock_adjust(sid: int, b: AdjustIn, u=Depends(user)):
+    need(u, "stock")
+    c = db(); r = c.execute("SELECT drug,qty FROM stock WHERE id=? AND removed=0", (sid,)).fetchone()
+    if not r: c.close(); raise HTTPException(404, "Batch not found")
+    if b.delta == 0 or r["qty"] + b.delta < 0: c.close(); raise HTTPException(422, "That would take the quantity below zero.")
+    c.execute("UPDATE stock SET qty=qty+? WHERE id=?", (b.delta, sid)); c.commit(); c.close()
+    log("stock", f"{r['drug']} batch #{sid}: {b.delta:+d} ({b.reason})", {}, {}, "Done", None, actor=u["email"]); return {"ok": True}
+
+@app.post("/stock/{sid}/remove")
+def stock_remove(sid: int, u=Depends(user)):
+    need(u, "stock"); c = db(); c.execute("UPDATE stock SET removed=1 WHERE id=?", (sid,)); c.commit(); c.close()
+    log("stock", f"batch #{sid} removed from list", {}, {}, "Done", None, actor=u["email"]); return {"ok": True}
+
+def notify_once(key, hours, text):
+    c = db(); r = c.execute("SELECT ts FROM alerted WHERE cluster=?", (key,)).fetchone()
+    if r and r["ts"] > (now() - dt.timedelta(hours=hours)).isoformat(): c.close(); return False
+    c.execute("INSERT INTO alerted(cluster,ts) VALUES(?,?) ON CONFLICT(cluster) DO UPDATE SET ts=excluded.ts", (key, now().isoformat())); c.commit(); c.close()
+    log("alert", text, {}, {}, "Sent", None, actor="system")
+    hook = setting("alert_webhook_url")
+    if hook: requests.post(hook, json={"text": text}, timeout=10)
+    for to in filter(None, (x.strip() for x in setting("alert_emails").split(","))): send_code(to, "", "MedFlow stock alert", text)
+    return True
 
 def last_scan():
     try: c = db(); r = c.execute("SELECT ts FROM alerted WHERE cluster='__lastscan__'").fetchone(); c.close(); return r["ts"] if r else None
@@ -771,8 +931,14 @@ def check_alerts():
             c.execute("INSERT INTO alerted(cluster,ts) VALUES(?,?) ON CONFLICT(cluster) DO UPDATE SET ts=excluded.ts", (a["cluster"], now().isoformat())); c.commit(); c.close()
             text = f"MedFlow outbreak alert ({a['severity']}): {a['cluster']}. {a['recent_7d']} cases in 7 days vs {a['baseline_7d']} baseline ({a['ratio']}x). Hotspot ward: {a['hotspot_ward']}. Notify the district surveillance officer."
             log("alert", text, {}, a, "Sent", None, actor="system"); sent.append(text)
-            if os.getenv("ALERT_WEBHOOK_URL"): requests.post(os.environ["ALERT_WEBHOOK_URL"], json={"text": text, "alert": a}, timeout=10)
-            for to in filter(None, (x.strip() for x in os.getenv("ALERT_EMAILS", "").split(","))): send_code(to, "", "MedFlow outbreak alert", text)
+            hook = setting("alert_webhook_url")
+            if hook: requests.post(hook, json={"text": text, "alert": a}, timeout=10)
+            for to in filter(None, (x.strip() for x in setting("alert_emails").split(","))): send_code(to, "", "MedFlow outbreak alert", text)
+        LAB = {"expired": "EXPIRED", "expiring": f"expires within {SOON_DAYS} days", "low": "low stock"}
+        for it in stock_issues():
+            if it["status"] in LAB:
+                t = f"MedFlow stock alert: {it['drug'].title()} batch {it['batch'] or '-'}: {LAB[it['status']]} ({it['qty']} {it['unit']}, expires {it['expiry']})."
+                if notify_once(f"stock:{it['id']}:{it['status']}", 168, t): sent.append(t)
     except Exception as e: print("alert check failed:", type(e).__name__); return []
     return sent
 

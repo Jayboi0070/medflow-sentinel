@@ -1,6 +1,6 @@
 // MedFlow service worker: network-first app shell with offline fallback. Private API data is never cached.
-const V = 'mf-v2', SHELL = ['/', '/family', '/app.css', '/manifest.webmanifest', '/icon-192.png'];
-const PRIVATE = ['/auth', '/admin', '/report', '/overview', '/audit', '/surveillance', '/formulary', '/family/', '/analyze', '/scan'];
+const V = 'mf-v3', SHELL = ['/', '/family', '/app.css', '/manifest.webmanifest', '/icon-192.png'];
+const PRIVATE = ['/auth', '/admin', '/report', '/overview', '/audit', '/surveillance', '/formulary', '/stock', '/family/', '/analyze', '/scan'];
 self.addEventListener('install', e => e.waitUntil(caches.open(V).then(c => c.addAll(SHELL)).then(() => self.skipWaiting())));
 self.addEventListener('activate', e => e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== V).map(k => caches.delete(k)))).then(() => self.clients.claim())));
 self.addEventListener('fetch', e => {
