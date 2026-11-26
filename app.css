@@ -49,3 +49,5 @@ header h1{font-size:1.15rem!important}
 #who{max-width:34vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bg-amber-100{font-size:.72rem!important;padding:.25rem .6rem!important;line-height:1.2}
 @media(max-width:640px){body{font-size:15px}.card{border-radius:16px!important}h2{font-size:1.25rem}}
+
+mark{background:color-mix(in srgb,var(--brand) 28%,transparent);color:inherit;border-radius:4px;padding:0 2px}

@@ -106,3 +106,10 @@ A Red prescription is only final after two different pharmacists/admins approve 
 
 ## Stock and expiry
 Pharmacy tab > Stock & expiry (also a Home tile for pharmacists/admins). Pharmacists and admins add batches, dispense and adjust; everyone can view. Status: OK, Low stock (at or below reorder level), Expiring soon (within 90 days), EXPIRED. Scheduled scans notify (webhook/email) once a week per batch. Prescription checks show an Info note when a tracked drug has no unexpired stock. All changes are in the audit log.
+
+## Reorder list
+Stock & expiry > Make reorder list: drugs whose in-date stock is at or below the reorder level, most urgent first, with a suggested quantity (up to twice the reorder level). Edit quantities, then share on WhatsApp, copy or print.
+
+## Evidence-backed intake and clinician review
+Every intake keeps the patient's statement exactly as entered (phone numbers, emails and long IDs masked; the hash of the raw text is stored). Rules and the optional AI propose observations; each one points to a span of the statement. AI items whose quote is not found verbatim, or that were inferred rather than stated, stay UNVERIFIED and block approval until a doctor/admin confirms, corrects (with a reason) or rejects them. Nurses can open, add notes and request clarification; only doctors/admins decide. Every step is stored with before/after values (intake_event) and a PHI-free line in the audit trail. Duplicate taps cannot create two records; a failed analysis leaves the saved statement and can be re-run. Review SLAs (SLA in main.py) are placeholders: set them to your approved protocol.
+Run the tests: python -m unittest tests.test_evidence -v

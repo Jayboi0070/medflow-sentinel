@@ -61,7 +61,7 @@ textarea,input,select{border:1px solid #b8c9c6;border-radius:8px;padding:.5rem .
 <footer data-i="foot" class="max-w-3xl mx-auto px-4 mt-6 text-xs text-slate-600">Educational information only, not medical advice. Always show medicines to a pharmacist or doctor before giving them. Nothing you type or photograph is stored. Medicine descriptions are general and may not fit every person.</footer>
 
 <script>
-const $=i=>document.getElementById(i),esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const $=i=>document.getElementById(i),esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(p,o){const r=await fetch(p,{method:o?'POST':'GET',headers:{'Content-Type':'application/json'},body:o?JSON.stringify(o):undefined});const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.detail||'Something went wrong');return j}
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tab').forEach(x=>x.setAttribute('aria-selected',x===b));['chk','cls'].forEach(t=>$(t).classList.toggle('hidden',t!==b.dataset.t));if(b.dataset.t==='cls'&&!$('cases').children.length)loadCases()});
 const b64=f=>new Promise((ok,no)=>{const r=new FileReader();r.onload=()=>ok(r.result.split(',')[1]);r.onerror=no;r.readAsDataURL(f)});

@@ -21,7 +21,8 @@ if PG:
     import psycopg
     from psycopg.rows import dict_row
 GKEY, GMODEL = os.getenv("GEMINI_API_KEY"), os.getenv("GEMINI_MODEL", "gemini-flash-latest")
-app = FastAPI(title="MedFlow Sentinel")
+if os.getenv("AI_DISABLED") == "1": GKEY = None   # real-patient mode: never send text to an AI service
+app = FastAPI(title="MedFlow Sentinel", docs_url=None, redoc_url=None, openapi_url=None)   # no public API map
 PII = [(re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+"), "[email]"), (re.compile(r"(?:\+?234|\b0)[\s-]?[789]\d{2}[\s-]?\d{3}[\s-]?\d{4}\b"), "[phone]"), (re.compile(r"\b\d{9,}\b"), "[id]")]
 def redact(t):
     for p, r in PII: t = p.sub(r, t)
@@ -91,12 +92,16 @@ PG_DDL = ["CREATE TABLE IF NOT EXISTS audit(id BIGSERIAL PRIMARY KEY, ts TEXT, k
           "CREATE OR REPLACE FUNCTION audit_immutable() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'audit log is immutable'; END; $$ LANGUAGE plpgsql",
           "DROP TRIGGER IF EXISTS audit_no_change ON audit",
           "CREATE TRIGGER audit_no_change BEFORE UPDATE OR DELETE ON audit FOR EACH ROW EXECUTE FUNCTION audit_immutable()",
-          "CREATE TABLE IF NOT EXISTS stock(id BIGSERIAL PRIMARY KEY, drug TEXT, batch TEXT, qty INTEGER, unit TEXT, expiry TEXT, reorder INTEGER, removed INTEGER DEFAULT 0, added_by TEXT, ts TEXT)"]
+          "CREATE TABLE IF NOT EXISTS stock(id BIGSERIAL PRIMARY KEY, drug TEXT, batch TEXT, qty INTEGER, unit TEXT, expiry TEXT, reorder INTEGER, removed INTEGER DEFAULT 0, added_by TEXT, ts TEXT)",
+          "CREATE TABLE IF NOT EXISTS intake(id BIGSERIAL PRIMARY KEY, ref TEXT UNIQUE, token TEXT, ts TEXT, actor TEXT, ward TEXT, age INTEGER, source TEXT, original TEXT, mask_count INTEGER, raw_hash TEXT, urgency TEXT, status TEXT, ai_source TEXT, result TEXT, evidence TEXT, missing TEXT, contradictions TEXT, audit_id BIGINT, reviewer TEXT, reviewed_ts TEXT, note TEXT, version INTEGER DEFAULT 1, follow_up TEXT)",
+          "CREATE TABLE IF NOT EXISTS intake_event(id BIGSERIAL PRIMARY KEY, intake_id BIGINT, ts TEXT, actor TEXT, action TEXT, old_value TEXT, new_value TEXT, note TEXT)"]
 SQLITE_DDL = """CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY, ts TEXT, kind TEXT, input TEXT, ai TEXT, rules TEXT, status TEXT, ref INTEGER, prev TEXT, hash TEXT);
     CREATE TABLE IF NOT EXISTS surv(id INTEGER PRIMARY KEY, ts TEXT, ward TEXT, cluster TEXT, icd TEXT, symptoms TEXT, drugs TEXT);
     CREATE TRIGGER IF NOT EXISTS no_upd BEFORE UPDATE ON audit BEGIN SELECT RAISE(ABORT,'audit log is immutable'); END;
     CREATE TRIGGER IF NOT EXISTS no_del BEFORE DELETE ON audit BEGIN SELECT RAISE(ABORT,'audit log is immutable'); END;
-    CREATE TABLE IF NOT EXISTS stock(id INTEGER PRIMARY KEY, drug TEXT, batch TEXT, qty INTEGER, unit TEXT, expiry TEXT, reorder INTEGER, removed INTEGER DEFAULT 0, added_by TEXT, ts TEXT);"""
+    CREATE TABLE IF NOT EXISTS stock(id INTEGER PRIMARY KEY, drug TEXT, batch TEXT, qty INTEGER, unit TEXT, expiry TEXT, reorder INTEGER, removed INTEGER DEFAULT 0, added_by TEXT, ts TEXT);
+    CREATE TABLE IF NOT EXISTS intake(id INTEGER PRIMARY KEY, ref TEXT UNIQUE, token TEXT, ts TEXT, actor TEXT, ward TEXT, age INTEGER, source TEXT, original TEXT, mask_count INTEGER, raw_hash TEXT, urgency TEXT, status TEXT, ai_source TEXT, result TEXT, evidence TEXT, missing TEXT, contradictions TEXT, audit_id INTEGER, reviewer TEXT, reviewed_ts TEXT, note TEXT, version INTEGER DEFAULT 1, follow_up TEXT);
+    CREATE TABLE IF NOT EXISTS intake_event(id INTEGER PRIMARY KEY, intake_id INTEGER, ts TEXT, actor TEXT, action TEXT, old_value TEXT, new_value TEXT, note TEXT);"""
 
 def init():
     c = db()
@@ -108,7 +113,9 @@ def init():
                  "CREATE TABLE IF NOT EXISTS sessions(token_hash TEXT PRIMARY KEY, email TEXT, expires TEXT)",
                  "CREATE TABLE IF NOT EXISTS alerted(cluster TEXT PRIMARY KEY, ts TEXT)",
                  "CREATE TABLE IF NOT EXISTS hits(k TEXT, ts TEXT)",
-                 "CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)"]: c.execute(stmt)
+                 "CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)",
+                 "CREATE INDEX IF NOT EXISTS ix_audit_kind_ref ON audit(kind, ref)", "CREATE INDEX IF NOT EXISTS ix_audit_ts ON audit(ts)", "CREATE INDEX IF NOT EXISTS ix_surv_ts ON surv(ts)", "CREATE INDEX IF NOT EXISTS ix_hits ON hits(k, ts)",
+                 "CREATE INDEX IF NOT EXISTS ix_intake_status ON intake(status, ts)", "CREATE INDEX IF NOT EXISTS ix_intake_token ON intake(token, actor)", "CREATE INDEX IF NOT EXISTS ix_intake_audit ON intake(audit_id)", "CREATE INDEX IF NOT EXISTS ix_intake_evt ON intake_event(intake_id)"]: c.execute(stmt)
     for stmt in ["ALTER TABLE audit ADD COLUMN " + ("IF NOT EXISTS " if PG else "") + "actor TEXT", "ALTER TABLE surv ADD COLUMN " + ("IF NOT EXISTS " if PG else "") + "demo INTEGER DEFAULT 0"]:
         try: c.execute(stmt)
         except Exception: pass   # SQLite: column already exists
@@ -155,6 +162,9 @@ def llm_json(prompt, parts=None, timeout=20):
 
 # ---------------------------------------------------------------- auth: emailed one-time code, approved professionals only
 sha = lambda x: hashlib.sha256((SECRET + x).encode()).hexdigest()
+def client_ip(request):
+    return request.headers.get("x-forwarded-for", "").split(",")[0].strip() or (request.client.host if request.client else "?")
+
 def limited(key, n, secs):
     """DB-backed so limits hold across serverless instances. Fails open if the DB errors."""
     try:
@@ -230,8 +240,8 @@ class CodeReq(BaseModel):
 @app.post("/auth/request-code")
 def request_code(req: CodeReq, request: Request):
     email = req.email.strip().lower()
-    if not re.fullmatch(r"[^@\s]{1,64}@[^@\s]{1,255}\.[^@\s]{2,}", email): raise HTTPException(422, "Enter a valid email address.")
-    if limited("ip" + (request.client.host if request.client else "?"), 10, 600) or limited("em" + email, 3, 600): raise HTTPException(429, "Too many attempts. Try again in a few minutes.")
+    if not re.fullmatch(r"[a-z0-9._%+\-]{1,64}@[a-z0-9.\-]{1,255}\.[a-z]{2,}", email): raise HTTPException(422, "Enter a valid email address.")
+    if limited("ip" + client_ip(request), 10, 600) or limited("em" + email, 3, 600): raise HTTPException(429, "Too many attempts. Try again in a few minutes.")
     c = db(); u = c.execute("SELECT status FROM users WHERE email=?", (email,)).fetchone()
     if not u:
         if not (req.attest and len(req.name.strip()) >= 3 and len(req.licence.strip()) >= 3):
@@ -268,17 +278,17 @@ def verify(req: Verify, response: Response):
         if not hmac.compare_digest(o["code_hash"], sha(email + given)): c.commit(); c.close(); raise bad
         c.execute("DELETE FROM otp WHERE email=?", (email,))
     tok = secrets.token_urlsafe(32)
-    c.execute("INSERT INTO sessions(token_hash,email,expires) VALUES(?,?,?)", (sha(tok), email, (now() + dt.timedelta(hours=12)).isoformat()))
+    c.execute("INSERT INTO sessions(token_hash,email,expires) VALUES(?,?,?)", (sha(tok), email, (now() + dt.timedelta(hours=12)).isoformat())); c.execute("DELETE FROM sessions WHERE expires<?", (now().isoformat(),))
     u = dict(c.execute("SELECT email,name,role,status FROM users WHERE email=?", (email,)).fetchone()); c.commit(); c.close()
     response.set_cookie("mf_session", tok, max_age=43200, httponly=True, samesite=SAMESITE, secure=SAMESITE == "none" or os.getenv("COOKIE_SECURE") == "1")
     return u
 
 @app.get("/auth/me")
 def me(request: Request):
-    if not AUTH_ON: return {"email": "local@dev", "name": "Local dev", "role": "admin", "status": "approved", "clinic": setting("clinic_name")}
+    if not AUTH_ON: return {"email": "local@dev", "name": "Local dev", "role": "admin", "status": "approved", "clinic": setting("clinic_name"), "demo": os.getenv("DEMO_MODE") == "1"}
     row = session_row(request)
     if not row: raise HTTPException(401, "Please sign in")
-    return {**{k: row[k] for k in ("email", "name", "role", "status")}, "clinic": setting("clinic_name")}
+    return {**{k: row[k] for k in ("email", "name", "role", "status")}, "clinic": setting("clinic_name"), "demo": os.getenv("DEMO_MODE") == "1"}
 
 @app.post("/auth/logout")
 def logout(request: Request, response: Response):
@@ -297,10 +307,77 @@ def admin_set(email: str, action: str, a=Depends(admin)):
     log("admin", f"{action} {email}", {}, {}, "Done", None, actor=a["email"]); return {"ok": True}
 
 # ---------------------------------------------------------------- Module 1: triage + SOAP
+# ---- evidence engine start
+VITAL_RE = {"BP": r"(?:bp|blood pressure)\D{0,5}(\d{2,3})\s*/\s*(\d{2,3})", "HR": r"(?:hr|pulse|heart rate)\D{0,5}(\d{2,3})", "Temp": r"temp(?:erature)?\D{0,5}(\d{2}(?:\.\d)?)", "SpO2": r"spo2\D{0,5}(\d{2,3})", "RR": r"(?:rr|resp(?:iratory)? rate)\D{0,5}(\d{2})"}
+NEG = re.compile(r"\b(no|not|without|denies|denied|never|negative for|none)\b[^.;!?]{0,25}$", re.I)
+FIELDS = {"symptom", "duration", "severity", "history", "medication", "allergy", "measurement", "red_flag", "other"}
+HIST = r"diabet\w*|hypertens\w*|asthma\w*|\bhiv\b|sickle\w*|pregnan\w*|epilep\w*|ulcer\w*|kidney\w*|heart (?:disease|failure)"
+SEV = r"\b(mild|moderate|severe|very bad|worst|unbearable)\b"
+SLA = {"Emergency": 10, "Urgent": 60, "Routine": 240}   # minutes until a case counts as overdue for review (defaults: adopt your approved protocol; not yet configurable in the app)
+AI_PROMPT = ('Extract facts from the patient statement below. Rules: use ONLY what the statement says; never invent symptoms, vital signs, history or quotes; every observation needs a quote copied EXACTLY from the statement; '
+             'use basis "inferred" if the patient did not say it directly; do not diagnose. Return JSON {"chief_complaint":str,"observations":[{"field":"symptom|duration|severity|history|medication|allergy|measurement|red_flag|other","value":str,"quote":str,"basis":"reported|inferred"}],"missing":[str],"contradictions":[str]}.\nSTATEMENT:\n')
+
+def find_span(text, quote):
+    """Where `quote` really occurs in the ORIGINAL statement (whitespace-tolerant, case-insensitive), or None."""
+    q = (quote or "").split()
+    if not q or len(" ".join(q)) < 3: return None
+    m = re.search(r"\s+".join(re.escape(w) for w in q), text, re.I)
+    return [m.start(), m.end()] if m else None
+
+def build_evidence(text, age=None):
+    """Rule-based observations, each tied to an exact span of the statement. Negated symptoms are recorded as denied, not reported."""
+    items, syms, contra = [], [], []
+    def add(field, value, m, note=""):
+        items.append({"id": len(items) + 1, "field": field, "value": value, "quote": text[m.start():m.end()], "span": [m.start(), m.end()], "basis": "reported", "source": "rules", "state": "supported", "note": note})
+    for k, p in SYMP.items():
+        hits = list(re.finditer(p, text, re.I))
+        if not hits: continue
+        neg = [bool(NEG.search(text[max(0, h.start() - 30):h.start()])) for h in hits]
+        if all(neg): add("symptom", "no " + k, hits[0], "denied by the patient"); continue
+        if any(neg): contra.append(f"'{k}' is both reported and denied in the statement.")
+        add("symptom", k, hits[neg.index(False)]); syms.append(k)
+    m = re.search(r"(?:for|since|x|past)\s+(\d+|a|one|two|three)\s*(minute|min|hour|day|week|month)s?", text, re.I)
+    if m: add("duration", f"{m[1]} {m[2]}(s)", m)
+    nvit = 0
+    for name, p in VITAL_RE.items():
+        m = re.search(p, text, re.I)
+        if m: nvit += 1; add("measurement", f"{name} {m[1]}" + (f"/{m[2]}" if name == "BP" else ""), m)
+    for name, p in RED.items():
+        m = re.search(p, text, re.I)
+        if m: add("red_flag", name, m, "negation nearby: confirm it is present" if NEG.search(text[max(0, m.start() - 30):m.start()]) else "rule-based flag")
+    m = re.search(r"allerg(?:ic|y|ies)\b[^.;]{0,40}", text, re.I)
+    if m: add("allergy", m.group(0).strip()[:60], m)
+    for d in ORDER:
+        m = re.search(r"\b(?:" + "|".join(re.escape(x) for x in [d["name"].replace("-", " ")] + d["alias"]) + r")\b", text, re.I)
+        if m: add("medication", d["name"], m, "mentioned in the statement")
+    for m in list(re.finditer(HIST, text, re.I))[:4]: add("history", m.group(0).lower(), m)
+    m = re.search(SEV, text, re.I)
+    if m: add("severity", m.group(0).lower(), m)
+    has = lambda f: any(i["field"] == f for i in items)
+    missing = (["Duration of symptoms not stated"] if not has("duration") else []) + (["No vital signs recorded"] if not nvit else []) + (["Allergy status not stated"] if not has("allergy") else []) + (["Age not recorded"] if age is None else [])
+    return {"items": items, "symptoms": syms, "missing": missing, "contradictions": contra}
+
+def clean_ai(ai, text, existing):
+    """Validate the model's observations: malformed items are dropped; a quote must be found verbatim in the statement and be stated directly, otherwise the item stays UNVERIFIED."""
+    out = []
+    if not isinstance(ai, dict) or not isinstance(ai.get("observations"), list): return out
+    seen = {(i["field"], i["value"].lower()) for i in existing}
+    for o in ai["observations"][:40]:
+        if not isinstance(o, dict): continue
+        f, v, q, b = str(o.get("field", "")).lower(), str(o.get("value", "")).strip()[:80], str(o.get("quote", "")).strip()[:160], str(o.get("basis", "inferred")).lower()
+        if f not in FIELDS or not v or (f, v.lower()) in seen: continue
+        seen.add((f, v.lower())); sp = find_span(text, q)
+        out.append({"id": 0, "field": f, "value": v, "quote": text[sp[0]:sp[1]] if sp else q, "span": sp, "quote_verified": bool(sp), "basis": "reported" if b == "reported" else "inferred", "source": "ai",
+                    "state": "supported" if (sp and b == "reported") else "unverified", "note": "" if sp else "AI quote not found in the statement"})
+    return out
+# ---- evidence engine end
+
 class Intake(BaseModel):
     text: str = Field(max_length=6000)
-    ward: str = "Unspecified"
-    age: int | None = None
+    ward: str = Field("Unspecified", max_length=60)
+    age: int | None = Field(None, ge=0, le=120)
+    token: str = Field("", max_length=40)        # made by the form: a repeated tap cannot create a second record
+    source: str = Field("typed", max_length=10)  # typed | voice
 
 def vitals_of(t):
     g = lambda p: re.search(p, t, re.I)
@@ -311,24 +388,19 @@ def vitals_of(t):
         if m: v[key] = float(m[1])
     return v
 
-@app.post("/analyze-intake")
-def analyze_intake(req: Intake, bg: BackgroundTasks, u=Depends(user)):
-    need(u, "triage")
-    t = redact(req.text.strip()); low = t.lower()
-    if len(t) < 10: raise HTTPException(422, "Enter at least a short symptom description.")
-    v = vitals_of(t)
-    syms = [k for k, p in SYMP.items() if re.search(p, low)]
-    dur = re.search(r"(?:for|since|x|past)\s+(\d+|a|one|two|three)\s*(minute|min|hour|day|week|month)s?", low)
-    cc = t.split(".")[0][:140]
-    ai = llm_json('Extract from this patient intake as JSON {"chief_complaint":str,"duration":str,"symptoms":[str]}. Do not diagnose.\n' + t)
+def analyse(t, age):
+    """One statement in, one evidence-backed draft out. The statement itself is never altered."""
+    ev = build_evidence(t, age); items, v = ev["items"], vitals_of(t)
+    ai = llm_json(AI_PROMPT + t); ai = ai if isinstance(ai, dict) else None
+    ai_items = clean_ai(ai, t, items)
+    for o in ai_items: o["id"] = len(items) + 1; items.append(o)
     src = "LLM + regex" if ai else "Rule-based extractor (" + ("no API key" if not GKEY else "Gemini call failed: " + (LLM["err"] or "unknown")) + ")"
-    if ai:
-        cc = ai.get("chief_complaint") or cc
-        syms = sorted(set(syms) | {s.lower() for s in ai.get("symptoms", []) if s.lower() in SYMP})
-    duration = (ai or {}).get("duration") or (f"{dur[1]} {dur[2]}(s)" if dur else "not stated")
+    syms = sorted(set(ev["symptoms"]) | {o["value"].lower() for o in ai_items if o["field"] == "symptom" and o["state"] == "supported" and o["value"].lower() in SYMP and not NEG.search(t[max(0, o["span"][0] - 30):o["span"][0]])})
+    d = next((i for i in items if i["field"] == "duration" and i["state"] == "supported"), None); duration = d["value"] if d else "not stated"
+    cc, low = t.split(".")[0][:140], t.lower()
     flags = [f"Red flag: {k}" for k, p in RED.items() if re.search(p, low)]
     if v.get("SpO2", 100) < 92: flags.append(f"Red flag: SpO2 {int(v['SpO2'])}% (<92%)")
-    ag = req.age if req.age is not None else 30   # age-specific limits: children differ from adults (verify against your paediatric triage guideline)
+    ag = age if age is not None else 30   # age-specific limits: children differ from adults (verify against your paediatric triage guideline)
     sbp_lo, hr_hi, rr_hi = (70 + 2 * ag if ag < 12 else 90), (180 if ag < 5 else 150 if ag < 12 else 130), (50 if ag < 5 else 40 if ag < 12 else 30)
     if v.get("_sbp", 200) < sbp_lo: flags.append(f"Red flag: systolic BP {v['_sbp']} (<{sbp_lo} for age {ag})")
     if v.get("HR", 80) > hr_hi: flags.append(f"Red flag: HR {int(v['HR'])} (>{hr_hi} for age {ag})")
@@ -337,31 +409,149 @@ def analyze_intake(req: Intake, bg: BackgroundTasks, u=Depends(user)):
     if v.get("Temp", 37) >= 39.5: urg.append(f"Urgent: Temp {v['Temp']}C (>=39.5)")
     if v.get("SpO2", 100) < 95 and not flags: urg.append("Urgent: SpO2 <95%")
     level = "Emergency" if flags else "Urgent" if urg or len(syms) >= 3 else "Routine"
-    cluster, cicd = next(((n, i) for n, s, i in CLUSTERS if s <= set(syms)), ("Other / unclustered", None))
+    cluster, cicd = next(((n, i) for n, s_, i in CLUSTERS if s_ <= set(syms)), ("Other / unclustered", None))
     icd = [{"code": cicd, "label": cluster, "basis": "symptom cluster (suggestive only)"}] if cicd else []
-    icd += [{"code": SYMP_ICD[s], "label": s, "basis": "symptom"} for s in syms if s in SYMP_ICD][:4]
+    icd += [{"code": SYMP_ICD[x], "label": x, "basis": "symptom"} for x in syms if x in SYMP_ICD][:4]
     vit = {k: val for k, val in v.items() if not k.startswith("_")}
     plan = {"Emergency": "Immediate clinician review. Activate emergency pathway, secure airway/IV access, continuous monitoring.",
             "Urgent": "Clinician review within 30-60 min. Repeat vitals in 15 min; start oral/IV rehydration if indicated.",
             "Routine": "Standard consultation queue. Symptomatic care, safety-net advice and follow-up in 48-72 h if not improving."}[level]
     if cluster.startswith(("Acute", "Fever + bleeding")): plan += " Isolate per IPC protocol and notify the surveillance focal person."
-    soap = {"S": f"Chief complaint: {cc}. Duration: {duration}. Symptoms: {', '.join(syms) or 'none extracted'}." + (f" Age {req.age}." if req.age else ""),
+    soap = {"S": f"Patient's own words: \"{cc}\". Duration: {duration}. Symptoms: {', '.join(syms) or 'none extracted'}." + (f" Age {age}." if age else ""),
             "O": ", ".join(f"{k} {val:g}" if isinstance(val, float) else f"{k} {val}" for k, val in vit.items()) or "No vitals recorded: obtain before triage is final.",
             "A": f"Triage: {level}. Suggestive cluster: {cluster}. Differential requires clinician confirmation.", "P": plan}
-    out = {"triage": level, "red_flags": flags + urg, "soap": soap, "icd10": icd, "vitals": vit, "cluster": cluster, "extraction_source": src}
-    c = db(); c.execute("INSERT INTO surv(ts,ward,cluster,icd,symptoms,drugs) VALUES(?,?,?,?,?,?)", (now().isoformat(), req.ward, cluster, cicd or "", ",".join(syms), "")); c.commit(); c.close()
+    out = {"triage": level, "red_flags": flags + urg, "soap": soap, "icd10": icd, "vitals": vit, "cluster": cluster, "extraction_source": src, "ai_summary": str((ai or {}).get("chief_complaint", ""))[:200]}
+    return {"out": out, "items": items, "syms": syms, "cluster": cluster, "cicd": cicd, "level": level, "flags": flags, "urg": urg,
+            "missing": ev["missing"] + ["(AI) " + str(x)[:160] for x in ((ai or {}).get("missing") or [])[:5]], "contra": ev["contradictions"] + ["(AI) " + str(x)[:160] for x in ((ai or {}).get("contradictions") or [])[:5]]}
+
+def intake_view(r):
+    d = {k: r[k] for k in ("id", "ref", "ts", "ward", "age", "source", "original", "mask_count", "raw_hash", "urgency", "status", "ai_source", "reviewer", "reviewed_ts", "note", "version", "follow_up", "audit_id")}
+    for k in ("result", "evidence", "missing", "contradictions"): d[k] = json.loads(r[k]) if r[k] else None
+    return d
+
+def full_view(iv):
+    ev = iv["evidence"] or []
+    return {**(iv["result"] or {}), "intake_id": iv["id"], "ref": iv["ref"], "status": iv["status"], "original": iv["original"], "evidence": ev, "missing": iv["missing"] or [], "contradictions": iv["contradictions"] or [], "unverified": sum(1 for i in ev if i["state"] == "unverified")}
+
+def intake_event(c, iid, actor, action, old=None, new=None, note=""):
+    c.execute("INSERT INTO intake_event(intake_id,ts,actor,action,old_value,new_value,note) VALUES(?,?,?,?,?,?,?)", (iid, now().isoformat(), actor, action, json.dumps(old) if old is not None else None, json.dumps(new) if new is not None else None, note[:500]))
+
+def finalize_intake(iid, ref, ward, actor, r):
+    base, items = r["out"], r["items"]
+    c = db(); c.execute("INSERT INTO surv(ts,ward,cluster,icd,symptoms,drugs) VALUES(?,?,?,?,?,?)", (now().isoformat(), ward, r["cluster"], r["cicd"] or "", ",".join(r["syms"]), "")); c.commit(); c.close()
+    aid = log("triage", f"intake {ref}", {"extraction": base["extraction_source"], "symptoms": r["syms"], "vitals": base["vitals"], "result": dict(base)}, {"level": r["level"], "flags": r["flags"] + r["urg"]}, actor=actor)   # the audit trail holds a reference, not the statement
+    head = {**base, "audit_id": aid, "intake_id": iid, "ref": ref, "status": "awaiting_review"}
+    c = db(); c.execute("UPDATE intake SET urgency=?, status='awaiting_review', ai_source=?, result=?, evidence=?, missing=?, contradictions=?, audit_id=? WHERE id=?",
+                        (r["level"], base["extraction_source"], json.dumps(head), json.dumps(items), json.dumps(r["missing"]), json.dumps(r["contra"]), aid, iid))
+    intake_event(c, iid, actor, "submitted", None, {"urgency": r["level"], "unverified": sum(1 for i in items if i["state"] == "unverified")}); c.commit()
+    row = c.execute("SELECT * FROM intake WHERE id=?", (iid,)).fetchone(); c.close()
+    return full_view(intake_view(row))
+
+@app.post("/analyze-intake")
+def analyze_intake(req: Intake, bg: BackgroundTasks, u=Depends(user)):
+    need(u, "triage")
+    raw = req.text.strip()
+    if len(raw) < 10: raise HTTPException(422, "Enter at least a short symptom description.")
+    t, c = redact(raw), db()
+    if req.token:
+        old = c.execute("SELECT * FROM intake WHERE token=? AND actor=?", (req.token, u["email"])).fetchone()
+        if old and old["result"]: c.close(); return full_view(intake_view(old))   # duplicate submission: return the first result
+    pat = r"\[(?:phone|email|id)\]"; masked = max(len(re.findall(pat, t)) - len(re.findall(pat, raw)), 0)
+    ref = "MF-" + secrets.token_hex(3).upper()
+    iid = c.execute("INSERT INTO intake(ref,token,ts,actor,ward,age,source,original,mask_count,raw_hash,status,version) VALUES(?,?,?,?,?,?,?,?,?,?,'processing',1) RETURNING id",
+                    (ref, req.token or None, now().isoformat(), u["email"], req.ward.strip() or "Unspecified", req.age, "voice" if req.source == "voice" else "typed", t, masked, hashlib.sha256(raw.encode()).hexdigest())).fetchone()["id"]
+    c.commit(); c.close()   # the original statement is saved BEFORE any analysis can fail
+    try: r = analyse(t, req.age)
+    except Exception as e:
+        print("analysis failed:", type(e).__name__)
+        c = db(); c.execute("UPDATE intake SET status='extraction_failed' WHERE id=?", (iid,)); c.commit(); c.close()
+        raise HTTPException(500, f"Your statement was saved as {ref}, but the analysis failed. Open it in the Review queue to re-run it.")
+    out = finalize_intake(iid, ref, req.ward.strip() or "Unspecified", u["email"], r)
     check_alerts() if os.getenv("VERCEL") else bg.add_task(check_alerts)   # serverless may freeze after the response, so run inline there
-    out["audit_id"] = log("triage", t, {"extraction": src, "symptoms": syms, "vitals": vit, "result": dict(out)}, {"level": level, "flags": flags + urg}, actor=u["email"])
     return out
+
+@app.post("/intake/{iid}/reanalyze")
+def intake_reanalyze(iid: int, u=Depends(user)):
+    need(u, "triage"); c = db(); r = c.execute("SELECT * FROM intake WHERE id=?", (iid,)).fetchone(); c.close()
+    if not r or r["status"] != "extraction_failed": raise HTTPException(404, "Nothing to re-analyse.")
+    return finalize_intake(iid, r["ref"], r["ward"], u["email"], analyse(r["original"], r["age"]))
+
+@app.get("/intake")
+def intake_list(status: str = "open", limit: int = 30, offset: int = 0, u=Depends(user)):
+    need(u, "triage"); limit, offset = max(1, min(limit, 100)), max(0, offset)
+    where = "WHERE status IN ('awaiting_review','in_progress','awaiting_clarification','reassessment','extraction_failed')" if status == "open" else "WHERE status='completed'" if status == "completed" else ""
+    c = db(); rows = [dict(r) for r in c.execute(f"SELECT id,ref,ts,urgency,status,ward,age,source,substr(original,1,90) AS headline,evidence FROM intake {where} ORDER BY CASE urgency WHEN 'Emergency' THEN 0 WHEN 'Urgent' THEN 1 ELSE 2 END, ts {'ASC' if status == 'open' else 'DESC'} LIMIT ? OFFSET ?", (limit, offset))]; c.close()
+    for r in rows:
+        ev = json.loads(r.pop("evidence") or "[]"); mins = (now() - dt.datetime.fromisoformat(r["ts"])).total_seconds() / 60
+        r["unverified"] = sum(1 for i in ev if i["state"] == "unverified"); r["overdue"] = r["status"] in ("awaiting_review", "in_progress", "reassessment") and mins > SLA.get(r["urgency"], 240)
+    return rows
+
+@app.get("/intake/{iid}")
+def intake_get(iid: int, u=Depends(user)):
+    need(u, "triage"); c = db(); r = c.execute("SELECT * FROM intake WHERE id=?", (iid,)).fetchone()
+    if not r: c.close(); raise HTTPException(404, "Record not found")
+    evts = [dict(x) for x in c.execute("SELECT ts,actor,action,old_value,new_value,note FROM intake_event WHERE intake_id=? ORDER BY id", (iid,))]; c.close()
+    return {**intake_view(r), "events": evts}
+
+class ReviewIn(BaseModel):
+    action: str = Field(max_length=20)   # open | confirm | reject | correct | clarify | note | approve | reopen | followup_done
+    version: int
+    item_id: int | None = None
+    value: str = Field("", max_length=160)
+    note: str = Field("", max_length=500)
+    follow_up_hours: int | None = Field(None, ge=1, le=720)
+
+# ---- review start
+@app.post("/intake/{iid}/review")
+def intake_review(iid: int, b: ReviewIn, u=Depends(user)):
+    """Clinician review. The AI never approves: deciding on evidence needs a signing role, and every change is kept with before/after values."""
+    need(u, "triage"); act = b.action
+    if act not in ("open", "confirm", "reject", "correct", "clarify", "note", "approve", "reopen", "followup_done"): raise HTTPException(422, "Unknown action.")
+    if act in ("confirm", "reject", "correct", "approve", "reopen"): need(u, "sign_triage")
+    c = db(); r = c.execute("SELECT * FROM intake WHERE id=?", (iid,)).fetchone()
+    def fail(code, msg): c.close(); raise HTTPException(code, msg)
+    if not r: fail(404, "Record not found")
+    if r["version"] != b.version: fail(409, "This record changed while you were reading it. It has been reloaded.")
+    ev, status, note, fu = json.loads(r["evidence"] or "[]"), r["status"], b.note.strip(), r["follow_up"]
+    item = next((i for i in ev if i["id"] == b.item_id), None); old = new = None
+    if status == "extraction_failed" and act != "note": fail(422, "Re-run the analysis first.")
+    if status == "completed" and act not in ("reopen", "note", "followup_done"): fail(422, "Already approved. Reopen it for reassessment to change it.")
+    if status != "completed" and act in ("reopen", "followup_done"): fail(422, "That only applies to an approved case.")
+    if act in ("confirm", "reject", "correct") and not item: fail(422, "Pick an item.")
+    if act in ("correct", "clarify", "reopen", "note") and not note: fail(422, "A note or reason is required.")
+    if act == "open":
+        if status not in ("awaiting_review", "awaiting_clarification", "reassessment"): c.close(); return {"ok": True, "status": status}
+        status = "in_progress"
+    elif act in ("confirm", "reject"):
+        old, new = {"state": item["state"]}, {"state": "confirmed" if act == "confirm" else "rejected"}; item.update(state=new["state"], by=u["email"])
+    elif act == "correct":
+        if not b.value.strip(): fail(422, "Enter the corrected value.")
+        old, new = {"value": item["value"], "state": item["state"]}, {"value": b.value.strip(), "state": "corrected"}; item.update(original_value=item["value"], value=b.value.strip(), state="corrected", by=u["email"])
+    elif act == "clarify": status = "awaiting_clarification"
+    elif act == "approve":
+        un = [i for i in ev if i["state"] == "unverified"]
+        if un: fail(422, f"{len(un)} unverified item(s) need a decision (confirm, correct or reject) first.")
+        status = "completed"; hrs = b.follow_up_hours or {"Urgent": 24, "Routine": 72}.get(r["urgency"]); fu = (now() + dt.timedelta(hours=hrs)).isoformat() if hrs else None
+    elif act == "reopen": status, fu = "reassessment", None
+    elif act == "followup_done": fu = None
+    decided = act in ("confirm", "reject", "correct", "approve", "reopen")
+    cur = c.execute("UPDATE intake SET evidence=?, status=?, version=version+1, reviewer=?, reviewed_ts=?, note=?, follow_up=? WHERE id=? AND version=?",
+                    (json.dumps(ev), status, u["email"] if decided else r["reviewer"], now().isoformat() if decided else r["reviewed_ts"], note or r["note"], fu, iid, b.version))
+    if cur.rowcount != 1: fail(409, "This record changed while you were reading it.")
+    intake_event(c, iid, u["email"], act, old if old is not None else {"status": r["status"]}, new if new is not None else {"status": status}, note); c.commit(); c.close()
+    if act in ("approve", "reopen"): log("sign-off", f"Clinician: {u['name']} (licence {u.get('licence', 'n/a')})", {}, {}, "Approved" if act == "approve" else "Reopened", r["audit_id"], actor=u["email"])
+    log("intake", f"{r['ref']}: {act}", {}, {"action": act}, "Done", None, actor=u["email"])   # no patient text in the audit trail
+    return {"ok": True, "status": status}
+# ---- review end
 
 # ---------------------------------------------------------------- Module 2: pharmacy auditor
 class Rx(BaseModel):
     prescription: str = Field(max_length=4000)
-    age: int
-    weight_kg: float | None = None
-    allergies: str = ""
-    current_meds: str = ""
-    ward: str = "Unspecified"
+    age: int = Field(ge=0, le=120)
+    weight_kg: float | None = Field(None, gt=0, le=300)
+    allergies: str = Field("", max_length=300)
+    current_meds: str = Field("", max_length=300)
+    ward: str = Field("Unspecified", max_length=60)
 
 def find_drug(low):
     return next((d for d in ORDER if d["name"].replace("-", " ") in low or d["name"] in low or any(x in low for x in d["alias"])), None)
@@ -547,6 +737,9 @@ def sign(rid: int, s: Sign, u=Depends(user)):
     c = db(); r = c.execute("SELECT kind FROM audit WHERE id=?", (rid,)).fetchone(); c.close()
     if not r or r["kind"] not in ("triage", "prescription"): raise HTTPException(404, "Record not found")
     need(u, "sign_triage" if r["kind"] == "triage" else "sign_rx")
+    if r["kind"] == "triage":
+        c = db(); it = c.execute("SELECT status FROM intake WHERE audit_id=?", (rid,)).fetchone(); c.close()
+        if it and it["status"] != "completed": raise HTTPException(422, "Review this case in the Review queue (evidence check) before signing off.")
     if s.decision not in ("Approved", "Rejected"): raise HTTPException(422, "Decision must be Approved or Rejected")
     c = db(); rec = c.execute("SELECT actor,rules FROM audit WHERE id=?", (rid,)).fetchone(); v = sign_state(c).get(rid); prior = [x["actor"] for x in c.execute("SELECT actor FROM audit WHERE kind='sign-off' AND ref=?", (rid,))]; c.close()
     if u["email"] in prior: raise HTTPException(422, "You already signed this record.")
@@ -604,7 +797,7 @@ def translate(strings, lang):
 
 @app.post("/family/check")
 def family_check(req: FamilyReq, request: Request):
-    if limited("fam" + (request.client.host if request.client else "?"), 40, 600): raise HTTPException(429, "Too many checks. Please wait a few minutes.")
+    if limited("fam" + client_ip(request), 40, 600): raise HTTPException(429, "Too many checks. Please wait a few minutes.")
     if not 5 <= len(req.medicines.strip()) <= 2000: raise HTTPException(422, "Type or scan the medicine names from the label or prescription.")
     r = _audit(Rx(prescription=req.medicines, age=8 if req.age_group == "child" else 30, allergies=req.allergies[:300], current_meds=req.other_meds[:300]), None, False)
     meds = [{"name": FORM[i["drug"]]["name"].replace("-", " ").title(), "use": use_for(FORM[i["drug"]]["cls"])} if i["drug"] else {"name": i["raw"][:60], "use": "Not in our list. Ask the pharmacist what this is."} for i in r["parsed"]]
@@ -624,7 +817,7 @@ def family_check(req: FamilyReq, request: Request):
 
 @app.post("/family/scan")
 def family_scan(req: Scan, request: Request):
-    if limited("fs" + (request.client.host if request.client else "?"), 10, 600): raise HTTPException(429, "Too many scans. Please wait a few minutes.")
+    if limited("fs" + client_ip(request), 10, 600): raise HTTPException(429, "Too many scans. Please wait a few minutes.")
     return _scan(req, None, False)
 
 CASES = [
@@ -717,12 +910,24 @@ def drug(q: str, weight: float | None = None, u=Depends(user)):
     return {"name": d["name"].replace("-", " ").title(), "class": d["cls"], "adult_max_mg_day": d["adult"], "paediatric_max_mg_kg_day": d["ped"],
             "paediatric_ceiling_mg_day": round(d["ped"] * weight) if d["ped"] and weight else None, "note": d["note"], "use": use_for(d["cls"]), "interactions": ints}
 
+def overview_intake(hours):
+    """Review-workflow numbers straight from the intake table (open cases are counted regardless of the time range)."""
+    try:
+        c = db(); t0 = now(); rng = {r["status"]: r["n"] for r in c.execute("SELECT status, COUNT(*) AS n FROM intake WHERE ts>? GROUP BY status", ((t0 - dt.timedelta(hours=hours)).isoformat(),))}
+        opn = [dict(r) for r in c.execute("SELECT urgency,ts,status FROM intake WHERE status IN ('awaiting_review','in_progress','awaiting_clarification','reassessment','extraction_failed')")]
+        fu = c.execute("SELECT COUNT(*) AS n FROM intake WHERE status='completed' AND follow_up IS NOT NULL AND follow_up<?", (t0.isoformat(),)).fetchone()["n"]; c.close()
+    except Exception: return {}
+    waiting = [x for x in opn if x["status"] != "awaiting_clarification"]
+    return {"intake": rng, "open_review": len(waiting), "clarify": len(opn) - len(waiting), "follow_ups_due": fu,
+            "overdue": sum(1 for x in waiting if (t0 - dt.datetime.fromisoformat(x["ts"])).total_seconds() / 60 > SLA.get(x["urgency"], 240))}
+
 @app.get("/overview")
-def overview(u=Depends(user)):
+def overview(hours: int = 24, u=Depends(user)):
+    hours = max(1, min(hours, 720))
     """Today-at-a-glance numbers for the Home tab (last 24 h)."""
     ls = last_scan()
     if not ls or ls < (now() - dt.timedelta(minutes=10)).isoformat(): check_alerts()
-    c = db(); rows = [dict(r) for r in c.execute("SELECT id,kind,rules FROM audit WHERE ts>? ORDER BY id", ((now() - dt.timedelta(hours=24)).isoformat(),))]
+    c = db(); rows = [dict(r) for r in c.execute("SELECT id,kind,rules FROM audit WHERE ts>? ORDER BY id", ((now() - dt.timedelta(hours=hours)).isoformat(),))]
     st = sign_state(c); signed = {k for k, v in st.items() if v["state"] in ("done", "rejected")}; c.close()
     tri, rx, pend = Counter(), Counter(), 0
     for r in rows:
@@ -733,7 +938,7 @@ def overview(u=Depends(user)):
     pu = 0
     if u["role"] == "admin":
         c = db(); pu = c.execute("SELECT COUNT(*) AS n FROM users WHERE status='pending'").fetchone()["n"]; c.close()
-    return {"triage": dict(tri), "rx": dict(rx), "pending": pend, "pending_users": pu, "stock_alerts": len([i for i in stock_issues() if i["status"] != "empty"]), "alerts": len(surveillance_stats(u)["alerts"])}
+    return {**overview_intake(hours), "hours": hours, "as_of": now().isoformat(), "triage": dict(tri), "rx": dict(rx), "pending": pend, "pending_users": pu, "stock_alerts": len([i for i in stock_issues() if i["status"] != "empty"]), "alerts": len(surveillance_stats(u)["alerts"])}
 
 @app.get("/family")
 def family_page(): return FileResponse(BASE / "family.html")
@@ -831,6 +1036,8 @@ def sign_state(c):
         except Exception: pass
     for r in c.execute("SELECT ref,status,input,actor FROM audit WHERE kind='sign-off' AND ref IS NOT NULL ORDER BY id"): sigs.setdefault(r["ref"], []).append(dict(r))
     for rid, lst in sigs.items():
+        ix = max((i for i, x in enumerate(lst) if x["status"] == "Reopened"), default=-1); lst = lst[ix + 1:]   # a reopened case needs a fresh sign-off
+        if not lst: continue
         ap = [x["input"].replace("Clinician: ", "") for x in lst if x["status"] == "Approved"]; rej = next((x["input"].replace("Clinician: ", "") for x in lst if x["status"] == "Rejected"), None)
         out[rid] = {"state": "rejected" if rej else ("done" if len({x["actor"] for x in lst if x["status"] == "Approved"}) >= 2 else "half") if (rid in reds and tp) else "done", "approvers": ap, "rejecter": rej}
     return out
@@ -878,6 +1085,23 @@ def stock_add(b: StockIn, u=Depends(user)):
     if len(name) < 2: raise HTTPException(422, "Enter the drug name.")
     c = db(); c.execute("INSERT INTO stock(drug,batch,qty,unit,expiry,reorder,removed,added_by,ts) VALUES(?,?,?,?,?,?,0,?,?)", (name, b.batch.strip(), b.qty, b.unit.strip() or "units", b.expiry, b.reorder, u["email"], now().isoformat()))
     c.commit(); c.close(); log("stock", f"added {b.qty} {b.unit} {name} batch {b.batch} exp {b.expiry}", {}, {}, "Done", None, actor=u["email"]); return {"ok": True}
+
+@app.get("/stock/reorder")
+def stock_reorder(u=Depends(user)):
+    """Drugs whose usable (in-date) stock is at or below the reorder level, most urgent first, with a suggested order of up to twice the reorder level."""
+    c = db(); rows = [dict(r) for r in c.execute("SELECT * FROM stock WHERE removed=0")]; c.close(); today, g = now().date(), {}
+    for r in rows:
+        r["status"] = stock_status(r, today); x = g.setdefault(r["drug"], {"drug": r["drug"], "unit": r["unit"], "safe": 0, "expiring": 0, "expired": 0, "reorder": 0})
+        x["reorder"] = max(x["reorder"], r["reorder"])
+        if r["status"] in ("ok", "low"): x["safe"] += r["qty"]
+        elif r["status"] == "expiring": x["expiring"] += r["qty"]
+        elif r["status"] == "expired": x["expired"] += r["qty"]
+    out = []
+    for x in g.values():
+        if x["safe"] > x["reorder"]: continue
+        x["reason"] = ("Out of usable stock" if x["safe"] == 0 else "Low stock") + (" (stock expiring soon)" if x["expiring"] else "") + (" (expired stock on shelf)" if x["expired"] else "")
+        x["suggested"] = max(x["reorder"] * 2 - x["safe"], x["reorder"], 10); out.append(x)
+    return sorted(out, key=lambda x: (x["safe"] > 0, x["safe"] / max(x["reorder"], 1)))
 
 @app.post("/stock/{sid}/adjust")
 def stock_adjust(sid: int, b: AdjustIn, u=Depends(user)):
