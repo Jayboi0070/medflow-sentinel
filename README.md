@@ -113,3 +113,6 @@ Stock & expiry > Make reorder list: drugs whose in-date stock is at or below the
 ## Evidence-backed intake and clinician review
 Every intake keeps the patient's statement exactly as entered (phone numbers, emails and long IDs masked; the hash of the raw text is stored). Rules and the optional AI propose observations; each one points to a span of the statement. AI items whose quote is not found verbatim, or that were inferred rather than stated, stay UNVERIFIED and block approval until a doctor/admin confirms, corrects (with a reason) or rejects them. Nurses can open, add notes and request clarification; only doctors/admins decide. Every step is stored with before/after values (intake_event) and a PHI-free line in the audit trail. Duplicate taps cannot create two records; a failed analysis leaves the saved statement and can be re-run. Review SLAs (SLA in main.py) are placeholders: set them to your approved protocol.
 Run the tests: python -m unittest tests.test_evidence -v
+
+## Vitals boxes
+The Triage form has separate boxes for BP, pulse, temperature, SpO2 and breathing rate. Values typed there are recorded as 'Measured by staff' (name and time), override numbers written inside the story (a mismatch is flagged), and drive the triage rules. Blank boxes appear as 'Not measured'. Offline notes keep their vitals.

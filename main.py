@@ -116,7 +116,7 @@ def init():
                  "CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)",
                  "CREATE INDEX IF NOT EXISTS ix_audit_kind_ref ON audit(kind, ref)", "CREATE INDEX IF NOT EXISTS ix_audit_ts ON audit(ts)", "CREATE INDEX IF NOT EXISTS ix_surv_ts ON surv(ts)", "CREATE INDEX IF NOT EXISTS ix_hits ON hits(k, ts)",
                  "CREATE INDEX IF NOT EXISTS ix_intake_status ON intake(status, ts)", "CREATE INDEX IF NOT EXISTS ix_intake_token ON intake(token, actor)", "CREATE INDEX IF NOT EXISTS ix_intake_audit ON intake(audit_id)", "CREATE INDEX IF NOT EXISTS ix_intake_evt ON intake_event(intake_id)"]: c.execute(stmt)
-    for stmt in ["ALTER TABLE audit ADD COLUMN " + ("IF NOT EXISTS " if PG else "") + "actor TEXT", "ALTER TABLE surv ADD COLUMN " + ("IF NOT EXISTS " if PG else "") + "demo INTEGER DEFAULT 0"]:
+    for stmt in ["ALTER TABLE audit ADD COLUMN " + ("IF NOT EXISTS " if PG else "") + "actor TEXT", "ALTER TABLE surv ADD COLUMN " + ("IF NOT EXISTS " if PG else "") + "demo INTEGER DEFAULT 0", "ALTER TABLE intake ADD COLUMN " + ("IF NOT EXISTS " if PG else "") + "vitals_in TEXT"]:
         try: c.execute(stmt)
         except Exception: pass   # SQLite: column already exists
     c.execute("UPDATE surv SET demo=1 WHERE symptoms='' AND cluster NOT IN ('Rx only','Other / unclustered') AND (demo IS NULL OR demo=0)")   # mark earlier seeded rows
@@ -378,6 +378,13 @@ class Intake(BaseModel):
     age: int | None = Field(None, ge=0, le=120)
     token: str = Field("", max_length=40)        # made by the form: a repeated tap cannot create a second record
     source: str = Field("typed", max_length=10)  # typed | voice
+    bp_sys: int | None = Field(None, ge=40, le=300)     # vitals MEASURED by staff (separate from what the patient says)
+    bp_dia: int | None = Field(None, ge=20, le=200)
+    hr: int | None = Field(None, ge=20, le=300)
+    temp: float | None = Field(None, ge=30, le=45)
+    spo2: int | None = Field(None, ge=50, le=100)
+    rr: int | None = Field(None, ge=4, le=80)
+    measured_at: str = Field("", max_length=30)         # when the device/nurse took them (ISO, UTC); ignored if implausible
 
 def vitals_of(t):
     g = lambda p: re.search(p, t, re.I)
@@ -388,9 +395,37 @@ def vitals_of(t):
         if m: v[key] = float(m[1])
     return v
 
-def analyse(t, age):
+def measured_from(req, u):
+    """Staff-measured vitals from the form boxes, or None. Entered by a named person at a recorded time."""
+    if (req.bp_sys is None) != (req.bp_dia is None): raise HTTPException(422, "Enter both numbers for blood pressure (top and bottom).")
+    m = {}
+    if req.bp_sys is not None:
+        if req.bp_sys <= req.bp_dia: raise HTTPException(422, "The top blood pressure number must be higher than the bottom one.")
+        m["BP"], m["_sbp"] = f"{req.bp_sys}/{req.bp_dia}", req.bp_sys
+    for k, val in (("HR", req.hr), ("Temp", req.temp), ("SpO2", req.spo2), ("RR", req.rr)):
+        if val is not None: m[k] = float(val)
+    if not m: return None
+    at = now()
+    try:
+        c = dt.datetime.fromisoformat(req.measured_at.replace("Z", "")) if req.measured_at else None
+        if c and now() - dt.timedelta(days=7) < c <= now() + dt.timedelta(minutes=5): at = c
+    except ValueError: pass
+    m.update(by=u["name"], by_email=u["email"], at=at.isoformat(timespec="seconds"))
+    return m
+
+def analyse(t, age, measured=None):
     """One statement in, one evidence-backed draft out. The statement itself is never altered."""
     ev = build_evidence(t, age); items, v = ev["items"], vitals_of(t)
+    covered, conflicts = {n for n in VITAL_RE if n in v}, []
+    if measured:   # staff-measured values win over numbers typed inside the story; a mismatch is flagged, not hidden
+        for n in VITAL_RE:
+            if n in measured and n in v and v[n] != measured[n]:
+                f = (lambda x: x) if n == "BP" else (lambda x: format(x, "g")); conflicts.append(f"{n} in the statement ({f(v[n])}) differs from the value measured by staff ({f(measured[n])}).")
+        items = [i for i in items if not (i["field"] == "measurement" and i["value"].split()[0] in measured)]
+        v.update({k: x for k, x in measured.items() if k in VITAL_RE or k == "_sbp"}); covered |= {n for n in VITAL_RE if n in measured}
+        for n in VITAL_RE:
+            if n in measured: items.append({"id": 0, "field": "measurement", "value": f"{n} {measured[n] if n == 'BP' else format(measured[n], 'g')}", "quote": "", "span": None, "basis": "measured", "source": "staff", "state": "supported",
+                                            "note": f"Measured by {measured['by']} at {measured['at'][11:16]} UTC", "by_name": measured["by"]})
     ai = llm_json(AI_PROMPT + t); ai = ai if isinstance(ai, dict) else None
     ai_items = clean_ai(ai, t, items)
     for o in ai_items: o["id"] = len(items) + 1; items.append(o)
@@ -413,20 +448,23 @@ def analyse(t, age):
     icd = [{"code": cicd, "label": cluster, "basis": "symptom cluster (suggestive only)"}] if cicd else []
     icd += [{"code": SYMP_ICD[x], "label": x, "basis": "symptom"} for x in syms if x in SYMP_ICD][:4]
     vit = {k: val for k, val in v.items() if not k.startswith("_")}
+    mk = {k for k in (measured or {}) if k in VITAL_RE}
+    fmtv = lambda k, val: f"{k} {val:g}" if isinstance(val, float) else f"{k} {val}"
     plan = {"Emergency": "Immediate clinician review. Activate emergency pathway, secure airway/IV access, continuous monitoring.",
             "Urgent": "Clinician review within 30-60 min. Repeat vitals in 15 min; start oral/IV rehydration if indicated.",
             "Routine": "Standard consultation queue. Symptomatic care, safety-net advice and follow-up in 48-72 h if not improving."}[level]
     if cluster.startswith(("Acute", "Fever + bleeding")): plan += " Isolate per IPC protocol and notify the surveillance focal person."
     soap = {"S": f"Patient's own words: \"{cc}\". Duration: {duration}. Symptoms: {', '.join(syms) or 'none extracted'}." + (f" Age {age}." if age else ""),
-            "O": ", ".join(f"{k} {val:g}" if isinstance(val, float) else f"{k} {val}" for k, val in vit.items()) or "No vitals recorded: obtain before triage is final.",
+            "O": "; ".join(x for x in (("Measured by staff: " + ", ".join(fmtv(k, vit[k]) for k in vit if k in mk)) if mk else "", ("From the statement: " + ", ".join(fmtv(k, vit[k]) for k in vit if k not in mk)) if any(k not in mk for k in vit) else "") if x) or "No vitals recorded: obtain before triage is final.",
             "A": f"Triage: {level}. Suggestive cluster: {cluster}. Differential requires clinician confirmation.", "P": plan}
+    for n, i in enumerate(items, 1): i["id"] = n   # stable ids after merging rules, AI and staff-measured items
     out = {"triage": level, "red_flags": flags + urg, "soap": soap, "icd10": icd, "vitals": vit, "cluster": cluster, "extraction_source": src, "ai_summary": str((ai or {}).get("chief_complaint", ""))[:200]}
     return {"out": out, "items": items, "syms": syms, "cluster": cluster, "cicd": cicd, "level": level, "flags": flags, "urg": urg,
-            "missing": ev["missing"] + ["(AI) " + str(x)[:160] for x in ((ai or {}).get("missing") or [])[:5]], "contra": ev["contradictions"] + ["(AI) " + str(x)[:160] for x in ((ai or {}).get("contradictions") or [])[:5]]}
+            "missing": [m for m in ev["missing"] if m != "No vital signs recorded"] + (["No vital signs recorded"] if not covered else [f"Not measured: {n}" for n in VITAL_RE if n not in covered]) + ["(AI) " + str(x)[:160] for x in ((ai or {}).get("missing") or [])[:5]], "contra": ev["contradictions"] + conflicts + ["(AI) " + str(x)[:160] for x in ((ai or {}).get("contradictions") or [])[:5]]}
 
 def intake_view(r):
     d = {k: r[k] for k in ("id", "ref", "ts", "ward", "age", "source", "original", "mask_count", "raw_hash", "urgency", "status", "ai_source", "reviewer", "reviewed_ts", "note", "version", "follow_up", "audit_id")}
-    for k in ("result", "evidence", "missing", "contradictions"): d[k] = json.loads(r[k]) if r[k] else None
+    for k in ("result", "evidence", "missing", "contradictions", "vitals_in"): d[k] = json.loads(r[k]) if r[k] else None
     return d
 
 def full_view(iv):
@@ -456,12 +494,13 @@ def analyze_intake(req: Intake, bg: BackgroundTasks, u=Depends(user)):
     if req.token:
         old = c.execute("SELECT * FROM intake WHERE token=? AND actor=?", (req.token, u["email"])).fetchone()
         if old and old["result"]: c.close(); return full_view(intake_view(old))   # duplicate submission: return the first result
+    measured = measured_from(req, u); vin = json.dumps(measured) if measured else None
     pat = r"\[(?:phone|email|id)\]"; masked = max(len(re.findall(pat, t)) - len(re.findall(pat, raw)), 0)
     ref = "MF-" + secrets.token_hex(3).upper()
-    iid = c.execute("INSERT INTO intake(ref,token,ts,actor,ward,age,source,original,mask_count,raw_hash,status,version) VALUES(?,?,?,?,?,?,?,?,?,?,'processing',1) RETURNING id",
-                    (ref, req.token or None, now().isoformat(), u["email"], req.ward.strip() or "Unspecified", req.age, "voice" if req.source == "voice" else "typed", t, masked, hashlib.sha256(raw.encode()).hexdigest())).fetchone()["id"]
+    iid = c.execute("INSERT INTO intake(ref,token,ts,actor,ward,age,source,original,mask_count,raw_hash,vitals_in,status,version) VALUES(?,?,?,?,?,?,?,?,?,?,?,'processing',1) RETURNING id",
+                    (ref, req.token or None, now().isoformat(), u["email"], req.ward.strip() or "Unspecified", req.age, "voice" if req.source == "voice" else "typed", t, masked, hashlib.sha256(raw.encode()).hexdigest(), vin)).fetchone()["id"]
     c.commit(); c.close()   # the original statement is saved BEFORE any analysis can fail
-    try: r = analyse(t, req.age)
+    try: r = analyse(t, req.age, measured)
     except Exception as e:
         print("analysis failed:", type(e).__name__)
         c = db(); c.execute("UPDATE intake SET status='extraction_failed' WHERE id=?", (iid,)); c.commit(); c.close()
@@ -474,7 +513,7 @@ def analyze_intake(req: Intake, bg: BackgroundTasks, u=Depends(user)):
 def intake_reanalyze(iid: int, u=Depends(user)):
     need(u, "triage"); c = db(); r = c.execute("SELECT * FROM intake WHERE id=?", (iid,)).fetchone(); c.close()
     if not r or r["status"] != "extraction_failed": raise HTTPException(404, "Nothing to re-analyse.")
-    return finalize_intake(iid, r["ref"], r["ward"], u["email"], analyse(r["original"], r["age"]))
+    return finalize_intake(iid, r["ref"], r["ward"], u["email"], analyse(r["original"], r["age"], json.loads(r["vitals_in"]) if r["vitals_in"] else None))
 
 @app.get("/intake")
 def intake_list(status: str = "open", limit: int = 30, offset: int = 0, u=Depends(user)):
