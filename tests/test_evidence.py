@@ -19,7 +19,7 @@ def load():
               now=lambda: dt.datetime.now(dt.UTC).replace(tzinfo=None, microsecond=0), GKEY=None, LLM={"err": ""})
     exec(part("RED = {", "ALLERGY = {"), ns)
     exec(part("# ---- evidence engine start", "class Intake"), ns)
-    exec(part("def vitals_of", "def analyse"), ns)
+    exec(part("def vitals_of", "def measured_from"), ns)
     return ns
 
 class Evidence(unittest.TestCase):
@@ -63,6 +63,33 @@ class Evidence(unittest.TestCase):
     def test_original_statement_is_not_changed_by_analysis(self):
         t = "Chest pain  and   sweating,\nBP 88/60"; ns = dict(self.ns); ns["llm_json"] = lambda p: None
         exec(part("def analyse", "def intake_view"), ns); ns["analyse"](t, 50); self.assertEqual(t, "Chest pain  and   sweating,\nBP 88/60")
+
+class Vitals(unittest.TestCase):
+    def ns_(self):
+        ns = dict(Evidence.ns); ns["llm_json"] = lambda p: None; exec(part("def measured_from", "def intake_view"), ns); return ns
+    M = lambda self, **k: dict(by="Nurse A", by_email="a@x.com", at="2026-11-20T10:05:00", **k)
+    def test_measured_vitals_drive_triage_and_are_labelled(self):
+        r = self.ns_()["analyse"]("I feel tired for 3 days.", 30, self.M(SpO2=90.0))
+        self.assertEqual(r["level"], "Emergency"); it = [i for i in r["items"] if i["field"] == "measurement"]
+        self.assertEqual((it[0]["source"], it[0]["basis"], it[0]["by_name"]), ("staff", "measured", "Nurse A")); self.assertIn("Measured by staff: SpO2 90", r["out"]["soap"]["O"])
+    def test_measured_value_beats_the_story_and_the_conflict_is_flagged(self):
+        r = self.ns_()["analyse"]("Dizzy for 2 days. BP 120/80.", 30, self.M(BP="80/50", _sbp=80))
+        self.assertEqual(r["level"], "Emergency"); self.assertTrue(any("BP" in c and "differs" in c for c in r["contra"]))
+        self.assertEqual(len([i for i in r["items"] if i["value"].startswith("BP")]), 1)
+    def test_missing_vitals_are_named(self):
+        r = self.ns_()["analyse"]("Headache for 2 days.", 30, self.M(HR=88.0))
+        self.assertIn("Not measured: BP", r["missing"]); self.assertNotIn("Not measured: HR", r["missing"])
+        self.assertIn("No vital signs recorded", self.ns_()["analyse"]("Headache for 2 days.", 30)["missing"])
+    def test_item_ids_are_unique(self):
+        r = self.ns_()["analyse"]("Fever for 2 days. BP 120/80. Takes panadol.", 30, self.M(BP="110/70", _sbp=110, Temp=38.5))
+        ids = [i["id"] for i in r["items"]]; self.assertEqual(len(ids), len(set(ids)))
+    def test_form_rules(self):
+        fn = self.ns_()["measured_from"]; R = lambda **k: type("R", (), {**dict(bp_sys=None, bp_dia=None, hr=None, temp=None, spo2=None, rr=None, measured_at=""), **k})()
+        u = {"name": "N", "email": "n@x.com"}
+        for bad in (R(bp_sys=120), R(bp_sys=80, bp_dia=120)):
+            with self.assertRaises(HTTPException): fn(bad, u)
+        self.assertIsNone(fn(R(), u)); m = fn(R(spo2=97), u); self.assertEqual((m["SpO2"], m["by"]), (97.0, "N"))
+        old = fn(R(hr=80, measured_at="2020-01-01T00:00:00Z"), u); self.assertNotEqual(old["at"][:4], "2020")   # implausible times are ignored
 
 class Review(unittest.TestCase):
     def setUp(self):
