@@ -298,7 +298,7 @@ def logout(request: Request, response: Response):
 
 @app.get("/admin/users")
 def admin_users(a=Depends(admin)):
-    c = db(); r = [dict(x) for x in c.execute("SELECT email,name,licence,role,status,created FROM users ORDER BY created DESC")]; c.close(); return r
+    c = db(); r = [dict(x) for x in c.execute("SELECT u.email,u.name,u.licence,u.role,u.status,u.created,(SELECT MAX(s.expires) FROM sessions s WHERE s.email=u.email) AS last_exp FROM users u ORDER BY CASE u.status WHEN 'pending' THEN 0 WHEN 'approved' THEN 1 ELSE 2 END, u.created DESC")]; c.close(); return r
 
 @app.post("/admin/users/{email}/{action}")
 def admin_set(email: str, action: str, a=Depends(admin)):
