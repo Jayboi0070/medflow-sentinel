@@ -8,8 +8,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SRC = (ROOT / "main.py").read_text()
 def part(a, b): return SRC[SRC.index(a):SRC.index(b)]
 
-class HTTPException(Exception):
-    def __init__(s, code, msg): s.code, s.msg = code, msg
+from tests.helpers import HTTPException   # the same class the app functions raise
 class App:
     def get(s, p): return lambda f: f
     post = get
@@ -93,21 +92,15 @@ class Vitals(unittest.TestCase):
 
 class Review(unittest.TestCase):
     def setUp(self):
-        self.con = sqlite3.connect(":memory:"); self.con.row_factory = sqlite3.Row
-        self.con.executescript("CREATE TABLE intake(id INTEGER PRIMARY KEY, ref TEXT, token TEXT, ts TEXT, actor TEXT, ward TEXT, age INTEGER, source TEXT, original TEXT, mask_count INTEGER, raw_hash TEXT, urgency TEXT, status TEXT, ai_source TEXT, result TEXT, evidence TEXT, missing TEXT, contradictions TEXT, audit_id INTEGER, reviewer TEXT, reviewed_ts TEXT, note TEXT, version INTEGER DEFAULT 1, follow_up TEXT);"
-                               "CREATE TABLE intake_event(id INTEGER PRIMARY KEY, intake_id INTEGER, ts TEXT, actor TEXT, action TEXT, old_value TEXT, new_value TEXT, note TEXT);")
+        from tests.helpers import build
+        self.con, w, ns = build()
         ev = [{"id": 1, "field": "symptom", "value": "fever", "state": "supported"}, {"id": 2, "field": "symptom", "value": "seizure", "state": "unverified"}]
-        self.con.execute("INSERT INTO intake(id,ref,ts,urgency,status,evidence,audit_id,version) VALUES(1,'MF-TEST','2026-01-01T00:00:00','Urgent','awaiting_review',?,7,1)", (json.dumps(ev),))
-        self.logs, con = [], self.con
-        class W:
-            def execute(s, q, p=()): return con.execute(q, p)
-            def commit(s): pass
-            def close(s): pass
+        self.con.execute("INSERT INTO intake(id,ref,ts,urgency,status,evidence,audit_id,version,clinic_id) VALUES(1,'MF-TEST','2026-01-01T00:00:00','Urgent','awaiting_review',?,7,1,1)", (json.dumps(ev),))
+        self.logs = []
         def need(u, a):
             ok = {"triage": {"admin", "doctor", "nurse"}, "sign_triage": {"admin", "doctor"}}[a]
             if u["role"] not in ok: raise HTTPException(403, "role")
-        ns = load(); ns.update(db=lambda: W(), need=need, log=lambda *a, **k: self.logs.append((a[0], a[1], a[4])))
-        exec(part("def intake_event", "def finalize_intake"), ns); exec(part("class ReviewIn", "# ---- review end"), ns); self.ns = ns
+        ns.update(need=need, log=lambda *a, **k: self.logs.append((a[0], a[1], a[4]))); self.ns = ns
     def go(self, role, action, ver, **kw):
         B = type("B", (), dict(action=action, version=ver, item_id=kw.get("item_id"), value=kw.get("value", ""), note=kw.get("note", ""), follow_up_hours=kw.get("hours")))
         return self.ns["intake_review"](1, B(), {"email": role + "@x.com", "name": role, "role": role})
