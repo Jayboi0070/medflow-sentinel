@@ -1,5 +1,6 @@
 {
 "_readme": "Edit freely. Drug format: name: [class, adult max mg/day or null, paediatric max mg/kg/day or null, aliases, note]. Values are conservative general-reference limits: a pharmacist MUST verify against the Nigeria EML / BNF before clinical use.",
+"_meta": {"ruleset_version": "1.0.0", "review_status": "unreviewed", "reviewed_by": null, "reviewed_on": null, "note": "Dose limits, interactions, weight bands and triage thresholds were compiled from general reference knowledge and have NOT been reviewed by a qualified professional."},
 "drugs": {
 "paracetamol":["Analgesic/antipyretic", 4000, 75, ["acetaminophen", "panadol"], ""],
 "ibuprofen":["NSAID", 2400, 40, ["brufen"], ""],

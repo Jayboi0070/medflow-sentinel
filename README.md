@@ -116,3 +116,10 @@ Run the tests: python -m unittest tests.test_evidence -v
 
 ## Vitals boxes
 The Triage form has separate boxes for BP, pulse, temperature, SpO2 and breathing rate. Values typed there are recorded as 'Measured by staff' (name and time), override numbers written inside the story (a mismatch is flagged), and drive the triage rules. Blank boxes appear as 'Not measured'. Offline notes keep their vitals.
+
+## Phase 2 (demo only)
+Synthetic data only: `DATA_MODE=demo` (default) requires every record to be confirmed synthetic. `DATA_MODE=real` is refused until the release gates (Home > Real patient data) are all recorded by qualified people, the clinical ruleset is approved, `REAL_DATA_ENABLE=1` is set and a retention period exists. See docs/DATA_LIFECYCLE.md and docs/PHASE2_REPORT.md.
+Run all tests: python -m unittest discover -s tests -t .   |   python tests/mutation_check.py
+
+## Phase 3: patient portal (demo only)
+Patients use `/portal`: accounts separate from staff, staff-confirmed linking to an existing pseudonymous patient reference, visit summaries published by a doctor or clinician, follow-up and referral status, messages to the clinic. Synthetic data only; real mode stays blocked by the release gates. See docs/PORTAL.md, docs/STATUS.md and docs/PHASE3_REPORT.md. Set COOKIE_SECURE=1 on https.
